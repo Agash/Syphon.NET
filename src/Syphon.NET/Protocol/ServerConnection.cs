@@ -20,8 +20,7 @@ internal sealed class ServerConnection : IDisposable
 
     public ServerConnection(string uuid)
     {
-        _receiver =
-            MessageReceiver.TryCreate(uuid, OnMessage)
+        _receiver = MessageReceiver.TryCreate(uuid, OnMessage)
             ?? throw new SyphonException($"The server's message port {uuid} could not be created.");
     }
 
@@ -198,8 +197,7 @@ internal sealed class ServerConnection : IDisposable
             }
 
             // The SDK reuses the info client's sender; a frame client without one gets its own.
-            MessageSender? sender =
-                _infoClients.GetValueOrDefault(client)
+            MessageSender? sender = _infoClients.GetValueOrDefault(client)
                 ?? MessageSender.TryCreate(client, PruneDeadClients);
             if (sender is null)
             {

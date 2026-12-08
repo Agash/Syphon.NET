@@ -70,12 +70,11 @@ public sealed class SyphonServerDescription : IEquatable<SyphonServerDescription
     /// <returns>The property list's bytes.</returns>
     public unsafe byte[] ToPropertyList()
     {
-        using NSData data =
-            NSPropertyListSerialization.DataWithPropertyList(
-                Dictionary,
-                NSPropertyListFormat.Binary,
-                out NSError? error
-            )
+        using NSData data = NSPropertyListSerialization.DataWithPropertyList(
+            Dictionary,
+            NSPropertyListFormat.Binary,
+            out NSError? error
+        )
             ?? throw new SyphonException(
                 $"The description could not be serialized. {error?.LocalizedDescription}"
             );

@@ -213,8 +213,7 @@ public sealed partial class SyphonServer : IDisposable
             );
         }
 
-        MTLRegion frame =
-            region
+        MTLRegion frame = region
             ?? new MTLRegion(
                 new MTLOrigin(0, 0, 0),
                 new MTLSize((nint)texture.Width, (nint)texture.Height, 1)
@@ -255,8 +254,7 @@ public sealed partial class SyphonServer : IDisposable
         }
         else
         {
-            IMTLBlitCommandEncoder blit =
-                commandBuffer.BlitCommandEncoder
+            IMTLBlitCommandEncoder blit = commandBuffer.BlitCommandEncoder
                 ?? throw new SyphonException("The command buffer gave no blit encoder.");
             blit.CopyFromTexture(
                 texture,
@@ -359,17 +357,13 @@ public sealed partial class SyphonServer : IDisposable
         }
 
         _frameOpen = false;
-        rendered.NotifyListener(
-            Listener,
-            value,
-            (_, _) =>
+        rendered.NotifyListener(Listener, value, (_, _) =>
+        {
+            if (!_disposed)
             {
-                if (!_disposed)
-                {
-                    Publish();
-                }
+                Publish();
             }
-        );
+        });
     }
 
     // One listener thread for every server's frames.

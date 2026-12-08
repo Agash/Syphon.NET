@@ -49,14 +49,11 @@ public sealed class ServerClientTests
 
         server.PublishPixels(Frames.Pattern(2, Width, Height), Width, Height);
         await WaitUntilAsync(() => client.HasNewFrame);
-        long second = ReceiveOne(
-            client,
-            frame =>
-            {
-                Assert.IsTrue(frame.IsNew);
-                Assert.AreEqual(2u, Frames.Index(Frames.Read(frame)));
-            }
-        );
+        long second = ReceiveOne(client, frame =>
+        {
+            Assert.IsTrue(frame.IsNew);
+            Assert.AreEqual(2u, Frames.Index(Frames.Read(frame)));
+        });
         Assert.IsGreaterThan(first, second);
     }
 
@@ -75,10 +72,8 @@ public sealed class ServerClientTests
         }
 
         await WaitUntilAsync(() => client.HasNewFrame);
-        _ = ReceiveOne(
-            client,
-            static frame =>
-                CollectionAssert.AreEqual(Frames.Pattern(9, Width, Height), Frames.Read(frame))
+        _ = ReceiveOne(client, static frame =>
+            CollectionAssert.AreEqual(Frames.Pattern(9, Width, Height), Frames.Read(frame))
         );
         _ = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => server.BeginFrame(0, Height));
     }
@@ -87,8 +82,8 @@ public sealed class ServerClientTests
     [TestMethod]
     public async Task BeginFrame_PublishedOnASharedEvent_ReachesClientsOnceSignalled()
     {
-        IMTLDevice device =
-            MTLDevice.SystemDefault ?? throw new AssertInconclusiveException("No Metal device.");
+        IMTLDevice device = MTLDevice.SystemDefault
+            ?? throw new AssertInconclusiveException("No Metal device.");
         using IMTLCommandQueue queue = device.CreateCommandQueue()!;
         using IMTLSharedEvent rendered = device.CreateSharedEvent()!;
         using SyphonServer server = new(Frames.UniqueName("event"));
@@ -150,8 +145,8 @@ public sealed class ServerClientTests
     [TestMethod]
     public async Task PublishTexture_CopiesAMetalTextureOnTheGpu()
     {
-        IMTLDevice device =
-            MTLDevice.SystemDefault ?? throw new AssertInconclusiveException("No Metal device.");
+        IMTLDevice device = MTLDevice.SystemDefault
+            ?? throw new AssertInconclusiveException("No Metal device.");
         using IMTLCommandQueue queue = device.CreateCommandQueue()!;
         using SyphonServer server = new(Frames.UniqueName("texture"));
         using SyphonClient client = new(server.Description);
@@ -203,8 +198,8 @@ public sealed class ServerClientTests
     [DataRow(true)]
     public async Task PublishTexture_PublishesARegion_FlippedWhenAsked(bool flipped)
     {
-        IMTLDevice device =
-            MTLDevice.SystemDefault ?? throw new AssertInconclusiveException("No Metal device.");
+        IMTLDevice device = MTLDevice.SystemDefault
+            ?? throw new AssertInconclusiveException("No Metal device.");
         using IMTLCommandQueue queue = device.CreateCommandQueue()!;
         using SyphonServer server = new(Frames.UniqueName("region"));
         using SyphonClient client = new(server.Description);
@@ -252,15 +247,12 @@ public sealed class ServerClientTests
         buffer.WaitUntilCompleted();
 
         await WaitUntilAsync(() => client.HasNewFrame);
-        _ = ReceiveOne(
-            client,
-            frame =>
-            {
-                Assert.AreEqual(Width, frame.Width);
-                Assert.AreEqual(Height, frame.Height);
-                CollectionAssert.AreEqual(expected, Frames.Read(frame));
-            }
-        );
+        _ = ReceiveOne(client, frame =>
+        {
+            Assert.AreEqual(Width, frame.Width);
+            Assert.AreEqual(Height, frame.Height);
+            CollectionAssert.AreEqual(expected, Frames.Read(frame));
+        });
         _ = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
             server.PublishTexture(
                 texture,
@@ -285,15 +277,12 @@ public sealed class ServerClientTests
             && client.TryReceive(out SyphonFrame probe) is SyphonReceiveResult.Received
             && Width != SizeAndDispose(probe)
         );
-        _ = ReceiveOne(
-            client,
-            static frame =>
-            {
-                Assert.AreEqual(128, frame.Width);
-                Assert.AreEqual(72, frame.Height);
-                CollectionAssert.AreEqual(Frames.Pattern(2, 128, 72), Frames.Read(frame));
-            }
-        );
+        _ = ReceiveOne(client, static frame =>
+        {
+            Assert.AreEqual(128, frame.Width);
+            Assert.AreEqual(72, frame.Height);
+            CollectionAssert.AreEqual(Frames.Pattern(2, 128, 72), Frames.Read(frame));
+        });
     }
 
     [TestMethod]
@@ -310,9 +299,8 @@ public sealed class ServerClientTests
         {
             server.PublishPixels(Frames.Pattern(2, Width, Height), Width, Height);
             await WaitUntilAsync(() => client.HasNewFrame);
-            _ = ReceiveOne(
-                client,
-                static frame => Assert.AreEqual(2u, Frames.Index(Frames.Read(frame)))
+            _ = ReceiveOne(client, static frame =>
+                Assert.AreEqual(2u, Frames.Index(Frames.Read(frame)))
             );
 
             byte[] kept = new byte[Width * Height * 4];
