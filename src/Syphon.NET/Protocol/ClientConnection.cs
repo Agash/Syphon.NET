@@ -29,8 +29,7 @@ internal sealed partial class ClientConnection : IDisposable
     {
         _serverUuid = serverUuid;
         _retirements = NotificationHub.Subscribe(OnNotification);
-        _receiver =
-            MessageReceiver.TryCreate(_uuid, OnMessage)
+        _receiver = MessageReceiver.TryCreate(_uuid, OnMessage)
             ?? throw new SyphonException(
                 $"The client's message port {_uuid} could not be created."
             );

@@ -254,12 +254,10 @@ public sealed partial class SyphonClient : IDisposable
         IMTLCommandQueue queue;
         lock (_gate)
         {
-            IMTLDevice device =
-                _options.Device
+            IMTLDevice device = _options.Device
                 ?? MTLDevice.SystemDefault
                 ?? throw new SyphonException("There is no Metal device to copy the frame on.");
-            _queue ??=
-                device.CreateCommandQueue()
+            _queue ??= device.CreateCommandQueue()
                 ?? throw new SyphonException("A Metal command queue could not be created.");
             queue = _queue;
             copy =
@@ -273,10 +271,10 @@ public sealed partial class SyphonClient : IDisposable
         using (IMTLTexture from = Surfaces.Texture(queue.Device, source))
         using (IMTLTexture to = Surfaces.Texture(queue.Device, copy))
         {
-            IMTLCommandBuffer buffer =
-                queue.CommandBuffer() ?? throw new SyphonException("No Metal command buffer.");
-            IMTLBlitCommandEncoder blit =
-                buffer.BlitCommandEncoder ?? throw new SyphonException("No Metal blit encoder.");
+            IMTLCommandBuffer buffer = queue.CommandBuffer()
+                ?? throw new SyphonException("No Metal command buffer.");
+            IMTLBlitCommandEncoder blit = buffer.BlitCommandEncoder
+                ?? throw new SyphonException("No Metal blit encoder.");
             blit.CopyFromTexture(
                 from,
                 0,

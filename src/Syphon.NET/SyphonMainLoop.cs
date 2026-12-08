@@ -93,10 +93,8 @@ public static class SyphonMainLoop
         // A run loop with no source returns at once; the timer keeps each turn waiting. A turn returns
         // when the work completes (Stop) or after a second, which bounds a stop that lands just before
         // the turn starts.
-        using NSTimer keepAlive = NSTimer.CreateRepeatingTimer(
-            TimeSpan.FromHours(1),
-            static _ => { }
-        );
+        using NSTimer keepAlive = NSTimer.CreateRepeatingTimer(TimeSpan.FromHours(1), static _ =>
+        { });
         NSRunLoop.Main.AddTimer(keepAlive, NSRunLoopMode.Default);
         try
         {

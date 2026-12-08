@@ -46,8 +46,7 @@ internal static class FlipCopy
         }
 
         IMTLComputePipelineState pipeline = Pipeline(source.Device);
-        IMTLComputeCommandEncoder encoder =
-            commandBuffer.ComputeCommandEncoder
+        IMTLComputeCommandEncoder encoder = commandBuffer.ComputeCommandEncoder
             ?? throw new SyphonException("The command buffer gave no compute encoder.");
         encoder.SetComputePipelineState(pipeline);
         encoder.SetTexture(source, 0);
@@ -81,16 +80,16 @@ internal static class FlipCopy
             }
 
             using MTLCompileOptions options = new();
-            IMTLLibrary library =
-                device.CreateLibrary(Source, options, out NSError? error)
+            IMTLLibrary library = device.CreateLibrary(Source, options, out NSError? error)
                 ?? throw new SyphonException(
                     $"The flip shader did not compile: {error?.LocalizedDescription}"
                 );
-            using IMTLFunction function =
-                library.CreateFunction("syphon_flip_copy")
+            using IMTLFunction function = library.CreateFunction("syphon_flip_copy")
                 ?? throw new SyphonException("The flip shader has no kernel.");
-            IMTLComputePipelineState pipeline =
-                device.CreateComputePipelineState(function, out error)
+            IMTLComputePipelineState pipeline = device.CreateComputePipelineState(
+                function,
+                out error
+            )
                 ?? throw new SyphonException(
                     $"The flip pipeline could not be created: {error?.LocalizedDescription}"
                 );
