@@ -27,15 +27,13 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          submodules: true # The tests build the Syphon framework
 
       - name: Setup .NET SDK
-        # Install both SDKs and let global.json pick: setup-dotnet resolving the pinned preview from
-        # global.json alone left the runner on its preinstalled 10.0.x, which cannot target net11.0.
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: |
-            10.0.x
-            11.0.x
+          dotnet-version: 11.0.x
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
@@ -43,7 +41,7 @@ jobs:
           languages: csharp
           build-mode: manual
 
-      # Manual build mode: the autobuilder does not know about the pinned preview SDK or the
+      # Manual build mode: the autobuilder does not know about the macOS workload or the
       # solution layout, and a build it cannot complete yields no analysis at all.
       # The macOS packs require Xcode 27.3 exactly, and the image's default Xcode moves with image
       # updates, so the job selects it by path.

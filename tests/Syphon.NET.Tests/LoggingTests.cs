@@ -1,119 +1,86 @@
-using Microsoft.Extensions.Logging;
-
 namespace Syphon.NET.Tests;
 
-/// <summary>
-/// What servers, clients and directories log through the logger factory they are given: the lifecycle
-/// an operator needs to follow, and the failures.
-/// </summary>
+/// <summary>What an operator reads of servers, clients and directories: their lifecycle, and every failure.</summary>
 [TestClass]
-public sealed class LoggingTests
+[OSCondition(OperatingSystems.OSX)]
+public sealed class LoggingTests(TestContext context) : IDisposable
 {
-    private const int Width = 32;
-    private const int Height = 16;
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+    private readonly CapturingLoggerFactory _logs = new();
 
-    public TestContext TestContext { get; set; } = null!;
+    public void Dispose() => _logs.Dispose();
 
     [TestMethod]
     public async Task ServerClientAndDirectory_LogTheirLifecycle()
     {
-        CancellationToken cancellationToken = TestContext.CancellationToken;
-        CapturingLoggerFactory logs = new();
         string name = Frames.UniqueName("logging");
-        using SyphonServerDirectory directory = new(logs);
-        SyphonServer server = new(name, new() { LoggerFactory = logs });
-        _ = await directory
-            .WaitForServerAsync(s => s.Name == name, cancellationToken)
-            .WaitAsync(Timeout, cancellationToken);
-
-        server.PublishPixels(Frames.Pattern(1, Width, Height), Width, Height);
-        SyphonClient client = new(server.Description, new() { LoggerFactory = logs });
-        TaskCompletionSource retired = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        client.ServerRetired += (_, _) => retired.TrySetResult();
-        server.PublishPixels(Frames.Pattern(2, Width, Height), Width, Height);
-        server.Dispose();
-        await retired.Task.WaitAsync(Timeout, cancellationToken);
-        client.Dispose();
-        await WaitUntilAsync(() => logs.Has(92, name), cancellationToken);
-
-        LogEntry started = logs.Single(50);
-        Assert.AreEqual(LogLevel.Information, started.Level);
-        StringAssert.Contains(started.Message, name);
-        Assert.IsTrue(logs.Has(51));
-        StringAssert.Contains(logs.Single(54).Message, "2 frames");
-        StringAssert.Contains(logs.Single(70).Message, name);
-        Assert.AreEqual(LogLevel.Information, logs.Single(72).Level);
-        _ = logs.Single(90, name);
-        Assert.IsFalse(logs.Entries.Any(static e => e.Level >= LogLevel.Warning));
-    }
-
-    [TestMethod]
-    public void Client_OfAServerThatIsNotRunning_LogsIt()
-    {
-        CapturingLoggerFactory logs = new();
-        SyphonServerDescription gone;
-        using (SyphonServer server = new(Frames.UniqueName("gone")))
-        {
-            gone = server.Description;
-        }
-
-        using SyphonClient client = new(gone, new() { LoggerFactory = logs });
-        Assert.IsFalse(client.IsValid);
-        Assert.AreEqual(LogLevel.Warning, logs.Single(71).Level);
-    }
-
-    [TestMethod]
-    public async Task RunAsync_LogsTheFailureItFaultsWith()
-    {
-        CapturingLoggerFactory logs = new();
-        using SyphonServer server = new(Frames.UniqueName("logging run"));
-        server.PublishPixels(Frames.Pattern(1, Width, Height), Width, Height);
-        using SyphonClient client = new(server.Description, new() { LoggerFactory = logs });
-        await WaitUntilAsync(() => client.HasNewFrame, TestContext.CancellationToken);
-
-        Task run = client.RunAsync(
-            static (in SyphonFrame _) => throw new InvalidDataException("handler"),
-            TestContext.CancellationToken
+        using SyphonServerDirectory directory = new(
+            new SyphonServerDirectoryOptions { LoggerFactory = _logs }
         );
-        _ = await Assert.ThrowsExactlyAsync<InvalidDataException>(() => run);
+        SyphonServer server = new(name, new SyphonServerOptions { LoggerFactory = _logs });
+        using SyphonClient client = new(
+            server.Description,
+            new SyphonClientOptions { LoggerFactory = _logs }
+        );
+        await Waits.UntilAsync(
+            () => server.HasClients && _logs.Has(90, name),
+            context.CancellationToken
+        );
+        server.PublishPixels(Frames.Pattern(1), Frames.Width, Frames.Height);
+        server.PublishPixels(Frames.Pattern(2), Frames.Width, Frames.Height);
+        server.Dispose();
+        await Waits.UntilAsync(
+            () => _logs.Has(72, name) && _logs.Has(92, name),
+            context.CancellationToken
+        );
 
-        LogEntry failed = logs.Single(74);
-        Assert.AreEqual(LogLevel.Error, failed.Level);
-        Assert.IsInstanceOfType<InvalidDataException>(failed.Exception);
+        Assert.Contains(name, _logs.Single(50).Message);
+        Assert.Contains(name, _logs.Single(51).Message);
+        Assert.Contains("2 frames", _logs.Single(54).Message);
+        Assert.Contains(name, _logs.Single(70).Message);
+        Assert.DoesNotContain(static entry => entry.Level >= LogLevel.Warning, _logs.Entries);
     }
 
     [TestMethod]
-    public async Task Directory_LogsAFailingEventHandler_AndKeepsServing()
+    public void AClientOfAServerThatIsNotRunning_LogsIt()
     {
-        CancellationToken cancellationToken = TestContext.CancellationToken;
-        CapturingLoggerFactory logs = new();
-        using SyphonServerDirectory directory = new(logs);
-        directory.ServerAnnounced += static (_, _) => throw new InvalidDataException("handler");
-        string first = Frames.UniqueName("failing handler");
-        string second = Frames.UniqueName("after the failure");
-        using SyphonServer one = new(first);
-        await WaitUntilAsync(() => logs.Has(95), cancellationToken);
-        using SyphonServer two = new(second);
-        _ = await directory
-            .WaitForServerAsync(s => s.Name == second, cancellationToken)
-            .WaitAsync(Timeout, cancellationToken);
+        SyphonServer server = new(Frames.UniqueName("gone"));
+        server.Dispose();
 
-        LogEntry failed = logs.Entries.First(static e => e.EventId == 95);
-        Assert.AreEqual(LogLevel.Error, failed.Level);
-        Assert.IsInstanceOfType<InvalidDataException>(failed.Exception);
+        using SyphonClient client = new(
+            server.Description,
+            new SyphonClientOptions { LoggerFactory = _logs }
+        );
+
+        Assert.IsFalse(client.IsServerRunning);
+        Assert.AreEqual(LogLevel.Warning, _logs.Single(71).Level);
     }
 
-    private static async Task WaitUntilAsync(
-        Func<bool> condition,
-        CancellationToken cancellationToken
-    )
+    [TestMethod]
+    public async Task AHandlerThatThrows_IsLogged_AndStopsNothing()
     {
-        DateTime deadline = DateTime.UtcNow + Timeout;
-        while (!condition())
-        {
-            Assert.IsLessThan(deadline, DateTime.UtcNow, "timed out");
-            await Task.Delay(20, cancellationToken);
-        }
+        string name = Frames.UniqueName("handlers");
+        using SyphonServerDirectory directory = new(
+            new SyphonServerDirectoryOptions { LoggerFactory = _logs }
+        );
+        directory.ServerAnnounced += static (_, _) => throw new InvalidDataException("directory");
+        SyphonServer server = new(name, new SyphonServerOptions { LoggerFactory = _logs });
+        server.ClientsChanged += static (_, _) => throw new InvalidDataException("server");
+        using SyphonClient client = new(
+            server.Description,
+            new SyphonClientOptions { LoggerFactory = _logs }
+        );
+        client.ServerRetired += static (_, _) => throw new InvalidDataException("client");
+
+        await Waits.UntilAsync(
+            () => _logs.Has(56, name) && _logs.Has(95, name),
+            context.CancellationToken
+        );
+        server.PublishPixels(Frames.Pattern(1), Frames.Width, Frames.Height);
+        await Waits.UntilAsync(() => client.HasNewFrame, context.CancellationToken);
+        server.Dispose();
+        await Waits.UntilAsync(() => _logs.Has(74, name), context.CancellationToken);
+
+        Assert.IsInstanceOfType<InvalidDataException>(_logs.Single(74).Exception);
+        Assert.IsInstanceOfType<InvalidDataException>(_logs.Single(95, name).Exception);
     }
 }

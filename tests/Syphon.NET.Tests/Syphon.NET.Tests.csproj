@@ -1,40 +1,55 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <!-- The library binds Microsoft's macOS frameworks (IOSurface/CoreVideo/Metal), so it is
-         macOS-only; tests share that target. -->
-    <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <!-- A test module on this target is an app: the SDK builds it into a .app bundle and points the
-         run command at the apphost inside it. That bundle is only emitted for a RID-specific build,
-         and Release otherwise defaults to a universal build with no single RID, which left the run
-         command with an empty RID segment (bin/Release/net11.0-macos//...) pointing at a bundle
-         that was never built - reported as a launch failure and zero tests. Pinning the host RID
-         keeps the path real on both arm64 and Intel machines. -->
+    <ApplicationId>net.syphon.tests</ApplicationId>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- On this framework a test module is an app bundle, which only a build for one architecture makes; a Release build
+         is universal otherwise and leaves the runner nothing to start. -->
     <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''"
       >$(NETCoreSdkPortableRuntimeIdentifier)</RuntimeIdentifier>
-    <ApplicationId>net.syphon.tests</ApplicationId>
-    <IsPackable>false</IsPackable>
-    <EnableMSTestRunner>true</EnableMSTestRunner>
-    <OutputType>Exe</OutputType>
-    <!-- Entry-point generation stays off (the Apple SDK's default): Main.cs starts AppKit before
-         handing over to the runner, which the IOSurface and directory tests need. Extension
-         registration is still generated, so Main.cs names no extension itself. -->
-    <!-- Launching via `open` goes through LaunchServices, which neither propagates the parent's
-         environment nor reliably forwards arguments, so the runner never completes its handshake
-         with `dotnet test`. Launch the app binary directly instead. -->
+    <!-- `open` passes on neither the environment nor the arguments the test platform needs, so the runner starts the
+         app's executable itself. -->
     <RunWithOpen>false</RunWithOpen>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <NoWarn>$(NoWarn);CA1515;CA1707;CS1591</NoWarn>
+    <!-- Program.cs starts the tests inside an AppKit application. -->
+    <GenerateTestingPlatformEntryPoint>false</GenerateTestingPlatformEntryPoint>
+    <FrameworkSources>$(MSBuildThisFileDirectory)../../external/Syphon-Framework/</FrameworkSources>
+    <FrameworkLibrary>$(MSBuildThisFileDirectory)$(IntermediateOutputPath)libSyphonProtocol.dylib</FrameworkLibrary>
   </PropertyGroup>
-
   <ItemGroup>
+    <FrameworkSource Include="$(FrameworkSources)SyphonPrivate.m;$(FrameworkSources)SyphonMessag*.m;$(FrameworkSources)SyphonCFMessage*.m;$(FrameworkSources)SyphonDispatch.c;$(FrameworkSources)Syphon*Base.m;$(FrameworkSources)Syphon*ConnectionManager.m;$(FrameworkSources)SyphonServerDirectory.m" />
+    <AssemblyMetadata Include="SyphonFrameworkLibrary" Value="$(FrameworkLibrary)" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Testing.Extensions.CodeCoverage" />
     <PackageReference Include="Microsoft.Testing.Platform.MSBuild" />
     <PackageReference Include="MSTest.TestAdapter" />
     <PackageReference Include="MSTest.TestFramework" />
-    <PackageReference Include="Microsoft.Testing.Extensions.CodeCoverage" />
   </ItemGroup>
-
   <ItemGroup>
-    <Using Include="Microsoft.VisualStudio.TestTools.UnitTesting" />
-    <ProjectReference Include="..\..\src\Syphon.NET\Syphon.NET.csproj" />
+    <ProjectReference Include="../../src/Syphon.NET/Syphon.NET.csproj" />
   </ItemGroup>
+  <!-- The test platform looks for its configuration beside the assembly, which in an app bundle is not where the SDK puts
+       a file it knows nothing about. -->
+  <Target Name="BundleTestConfiguration" AfterTargets="GenerateTestingPlatformConfigurationFile">
+    <ItemGroup>
+      <ResolvedFileToPublish
+        Condition="'%(RelativePath)' == '$(AssemblyName).testconfig.json'"
+        PublishFolderType="Assembly"
+      />
+    </ItemGroup>
+  </Target>
+  <!-- The Syphon framework's own servers, clients and directory, the other side of the interop tests. Its Metal and OpenGL
+       drawing is left out: the tests write and read the shared surfaces themselves. -->
+  <Target
+    Name="BuildSyphonFramework"
+    BeforeTargets="CoreCompile"
+    Condition="$([MSBuild]::IsOSPlatform('OSX')) and '$(DesignTimeBuild)' != 'true'"
+    Inputs="@(FrameworkSource);$(MSBuildThisFileFullPath)"
+    Outputs="$(FrameworkLibrary)"
+  >
+    <Error
+      Condition="!Exists('$(FrameworkSources)SyphonPrivate.m')"
+      Text="The Syphon framework's sources are missing; run git submodule update --init."
+    />
+    <Exec Command="xcrun clang -dynamiclib -fobjc-arc -fmodules -w -mmacosx-version-min=$(SupportedOSPlatformVersion) -include &quot;$(FrameworkSources)Syphon_Prefix.pch&quot; -framework Cocoa -framework IOSurface -o &quot;$(FrameworkLibrary)&quot; @(FrameworkSource->'&quot;%(FullPath)&quot;', ' ')" />
+  </Target>
 </Project>

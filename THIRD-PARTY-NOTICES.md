@@ -9,12 +9,4 @@ for development; none of it ships in the package.
 - License: Simplified BSD (2-clause)
 - Location: `external/Syphon-Framework` (git submodule)
 
-The protocol reference Syphon.NET implements. Its license text is the submodule's `License.txt`.
-
-## syphon-python
-
-- Project: https://github.com/cansik/syphon-python
-- License: MIT
-
-Installed by developers and CI (not vendored) to run the Syphon framework as the peer of the interop
-tests in `tests/interop/syphon_peer.py`.
+The protocol reference Syphon.NET implements, and the peer its interop tests build. Its license text is the submodule's `License.txt`.

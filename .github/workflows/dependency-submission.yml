@@ -30,9 +30,7 @@ jobs:
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: |
-            10.0.x
-            11.0.x
+          dotnet-version: 11.0.x
 
       # The macOS packs require Xcode 27.3 exactly, and the image's default Xcode moves with image
       # updates, so the job selects it by path.

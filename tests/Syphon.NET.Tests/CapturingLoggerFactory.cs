@@ -1,45 +1,38 @@
 using System.Collections.Concurrent;
-using Microsoft.Extensions.Logging;
 
 namespace Syphon.NET.Tests;
 
-internal sealed record LogEntry(
-    string Category,
-    int EventId,
-    LogLevel Level,
-    string Message,
-    Exception? Exception
-);
-
-// Keeps every entry logged through it, for tests to check what was logged.
+/// <summary>Keeps every entry logged through it.</summary>
 internal sealed class CapturingLoggerFactory : ILoggerFactory
 {
     private readonly ConcurrentQueue<LogEntry> _entries = new();
 
     public IReadOnlyCollection<LogEntry> Entries => _entries;
 
-    public LogEntry Single(int eventId) => Entries.Single(e => e.EventId == eventId);
+    public LogEntry Single(int eventId) => Entries.Single(entry => entry.EventId == eventId);
 
-    public bool Has(int eventId) => Entries.Any(e => e.EventId == eventId);
-
-    // A directory logs every server on the machine, not only the test's: these pick the test's own.
+    /// <summary>
+    /// The entry about one server: a directory logs every server of the computer, the tests' and others.
+    /// </summary>
     public LogEntry Single(int eventId, string about) =>
-        Entries.Single(e =>
-            e.EventId == eventId && e.Message.Contains(about, StringComparison.Ordinal)
-        );
+        Entries.Single(entry => Is(entry, eventId, about));
 
-    public bool Has(int eventId, string about) =>
-        Entries.Any(e =>
-            e.EventId == eventId && e.Message.Contains(about, StringComparison.Ordinal)
-        );
+    public bool Has(int eventId, string about) => Entries.Any(entry => Is(entry, eventId, about));
 
-    public ILogger CreateLogger(string categoryName) => new Logger(categoryName, _entries);
+    public ILogger CreateLogger(string categoryName) => new Logger(_entries);
 
-    public void AddProvider(ILoggerProvider provider) { }
+    public void AddProvider(ILoggerProvider provider) =>
+        throw new NotSupportedException("Entries are only kept here.");
 
-    public void Dispose() { }
+    public void Dispose()
+    {
+        // Nothing is held but the entries, which tests read after the fact.
+    }
 
-    private sealed class Logger(string category, ConcurrentQueue<LogEntry> entries) : ILogger
+    private static bool Is(LogEntry entry, int eventId, string about) =>
+        entry.EventId == eventId && entry.Message.Contains(about, StringComparison.Ordinal);
+
+    private sealed class Logger(ConcurrentQueue<LogEntry> entries) : ILogger
     {
         public IDisposable? BeginScope<TState>(TState state)
             where TState : notnull => null;
@@ -54,7 +47,7 @@ internal sealed class CapturingLoggerFactory : ILoggerFactory
             Func<TState, Exception?, string> formatter
         ) =>
             entries.Enqueue(
-                new(category, eventId.Id, logLevel, formatter(state, exception), exception)
+                new LogEntry(eventId.Id, logLevel, formatter(state, exception), exception)
             );
     }
 }

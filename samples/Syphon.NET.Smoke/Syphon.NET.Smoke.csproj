@@ -9,11 +9,11 @@
     <!-- A smoke run needs no debug symbols bundle. -->
     <NoDSymUtil>true</NoDSymUtil>
     <IsPackable>false</IsPackable>
-    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
     <!-- A native executable ships no XML docs; this project's only feed IDE0005. -->
     <PublishDocumentationFiles>false</PublishDocumentationFiles>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\..\src\Syphon.NET\Syphon.NET.csproj" />
+    <ProjectReference Include="../../src/Syphon.NET/Syphon.NET.csproj" />
   </ItemGroup>
 </Project>

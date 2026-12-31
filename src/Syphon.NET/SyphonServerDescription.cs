@@ -1,122 +1,102 @@
+using System.Diagnostics.CodeAnalysis;
 using Syphon.NET.Protocol;
 
 namespace Syphon.NET;
 
 /// <summary>
-/// A Syphon server as it describes itself to clients: what a directory lists and what a client
-/// connects with. The UUID is its identity; the name can change while it runs.
+/// A Syphon server as it describes itself: what a directory lists and what a client connects with. The ID stays the same
+/// while the server runs; the name can change.
 /// </summary>
-public sealed class SyphonServerDescription : IEquatable<SyphonServerDescription>
+public sealed record SyphonServerDescription
 {
-    internal SyphonServerDescription(NSDictionary dictionary)
+    internal SyphonServerDescription(
+        string id,
+        string name,
+        string applicationName,
+        bool sharesIOSurfaces
+    )
     {
-        Dictionary = dictionary;
-        Uuid = Read(dictionary, SyphonProtocol.UuidKey) ?? string.Empty;
-        Name = Read(dictionary, SyphonProtocol.NameKey) ?? string.Empty;
-        AppName = Read(dictionary, SyphonProtocol.AppNameKey) ?? string.Empty;
+        Id = id;
+        Name = name;
+        ApplicationName = applicationName;
+        SharesIOSurfaces = sharesIOSurfaces;
     }
 
-    /// <summary>The server's identity, which never changes while it runs.</summary>
-    public string Uuid { get; }
+    /// <summary>Gets the server's identity.</summary>
+    public string Id { get; }
 
-    /// <summary>The server's name; often empty, when the application's name says enough.</summary>
+    /// <summary>Gets the server's name, which is often empty when the application's name says enough.</summary>
     public string Name { get; }
 
-    /// <summary>The name of the application running the server.</summary>
-    public string AppName { get; }
+    /// <summary>Gets the name of the application the server runs in.</summary>
+    public string ApplicationName { get; }
 
-    /// <summary>Whether the server shares IOSurfaces, the only kind of surface Syphon has shipped.</summary>
-    public bool SharesIOSurfaces =>
-        Dictionary[SyphonProtocol.SurfacesKey] is NSArray surfaces
-        && Enumerable
-            .Range(0, (int)surfaces.Count)
-            .Any(i =>
-                surfaces.GetItem<NSDictionary>((nuint)i)?[SyphonProtocol.SurfaceTypeKey]
-                    is NSString type
-                && type == SyphonProtocol.SurfaceTypeIOSurface
-            );
-
-    internal NSDictionary Dictionary { get; }
+    /// <summary>Gets a value indicating whether the server shares IOSurfaces, the only kind of surface Syphon has.</summary>
+    public bool SharesIOSurfaces { get; }
 
     /// <summary>
-    /// Reads a description another process exported with <see cref="ToPropertyList"/>, to connect a
-    /// client without a directory.
+    /// Reads a description another process exported with <see cref="ToPropertyList"/>, to connect without a directory.
     /// </summary>
-    /// <param name="propertyList">The property list's bytes.</param>
+    /// <param name="propertyList">The property list, binary or XML.</param>
     /// <returns>The description.</returns>
-    /// <exception cref="ArgumentException">The bytes are not a server description.</exception>
-    public static SyphonServerDescription FromPropertyList(ReadOnlySpan<byte> propertyList)
+    /// <exception cref="FormatException">The bytes are no server description.</exception>
+    public static SyphonServerDescription FromPropertyList(ReadOnlySpan<byte> propertyList) =>
+        TryFromPropertyList(propertyList, out SyphonServerDescription? server)
+            ? server
+            : throw new FormatException("The data is not a Syphon server description.");
+
+    /// <summary>
+    /// Reads a description another process exported with <see cref="ToPropertyList"/>, if it is one.
+    /// </summary>
+    /// <param name="propertyList">The property list, binary or XML.</param>
+    /// <param name="server">The description.</param>
+    /// <returns>Whether the bytes are a server description.</returns>
+    public static bool TryFromPropertyList(
+        ReadOnlySpan<byte> propertyList,
+        [NotNullWhen(true)] out SyphonServerDescription? server
+    )
     {
-        using NSData data = NSData.FromArray(propertyList.ToArray());
+        using var data = NSData.FromArray(propertyList.ToArray());
         NSPropertyListFormat format = NSPropertyListFormat.Binary;
-        NSObject? read = NSPropertyListSerialization.PropertyListWithData(
+        using NSObject? read = NSPropertyListSerialization.PropertyListWithData(
             data,
             ref format,
-            out NSError? error
+            out _
         );
-        return
-            read is NSDictionary dictionary && Read(dictionary, SyphonProtocol.UuidKey) is not null
-            ? new SyphonServerDescription(dictionary)
-            : throw new ArgumentException(
-                $"The data is not a Syphon server description. {error?.LocalizedDescription}",
-                nameof(propertyList)
-            );
+        server = null;
+        return read is NSDictionary dictionary
+            && ServerDescriptionDictionary.TryRead(dictionary, out server);
     }
 
     /// <summary>
-    /// The description as a binary property list, which another process reads with
-    /// <see cref="FromPropertyList"/> to connect without a directory.
+    /// The description as a binary property list, which another process reads with <see cref="FromPropertyList"/> to
+    /// connect without a directory. The Syphon framework's clients take the same dictionary.
     /// </summary>
-    /// <returns>The property list's bytes.</returns>
-    public unsafe byte[] ToPropertyList()
+    /// <returns>The property list.</returns>
+    public byte[] ToPropertyList()
     {
-        using NSData data = NSPropertyListSerialization.DataWithPropertyList(
-            Dictionary,
+        using NSDictionary dictionary = ServerDescriptionDictionary.Create(this);
+        using NSData? data = NSPropertyListSerialization.DataWithPropertyList(
+            dictionary,
             NSPropertyListFormat.Binary,
             out NSError? error
-        )
-            ?? throw new SyphonException(
-                $"The description could not be serialized. {error?.LocalizedDescription}"
-            );
-        return new ReadOnlySpan<byte>((void*)data.Bytes, (int)data.Length).ToArray();
+        );
+        using (error)
+        {
+            return data?.ToArray()
+                ?? throw new SyphonException(
+                    $"The description could not be serialized: {error?.LocalizedDescription}"
+                );
+        }
     }
 
-    /// <inheritdoc/>
-    public bool Equals(SyphonServerDescription? other) =>
-        other is not null && string.Equals(Uuid, other.Uuid, StringComparison.Ordinal);
-
-    /// <inheritdoc/>
-    public override bool Equals(object? obj) => Equals(obj as SyphonServerDescription);
-
-    /// <inheritdoc/>
-    public override int GetHashCode() => StringComparer.Ordinal.GetHashCode(Uuid);
-
-    /// <inheritdoc/>
+    /// <summary>The application's and the server's name, as a list shows them.</summary>
+    /// <returns>Both names, or the one that is not empty.</returns>
     public override string ToString() =>
-        Name.Length == 0 ? AppName
-        : AppName.Length == 0 ? Name
-        : $"{AppName}: {Name}";
-
-    // The dictionary a server announces (SyphonServerBase.serverDescription).
-    internal static SyphonServerDescription Create(string uuid, string name, string appName)
-    {
-        using NSMutableDictionary surface = new()
+        (ApplicationName, Name) switch
         {
-            [SyphonProtocol.SurfaceTypeKey] = new NSString(SyphonProtocol.SurfaceTypeIOSurface),
+            (_, "") => ApplicationName,
+            ("", _) => Name,
+            _ => $"{ApplicationName}: {Name}",
         };
-        NSMutableDictionary dictionary = new()
-        {
-            [SyphonProtocol.DictionaryVersionKey] = NSNumber.FromUInt32(
-                SyphonProtocol.DictionaryVersion
-            ),
-            [SyphonProtocol.NameKey] = new NSString(name),
-            [SyphonProtocol.UuidKey] = new NSString(uuid),
-            [SyphonProtocol.AppNameKey] = new NSString(appName),
-            [SyphonProtocol.SurfacesKey] = NSArray.FromNSObjects(surface),
-        };
-        return new SyphonServerDescription(dictionary);
-    }
-
-    private static string? Read(NSDictionary dictionary, string key) =>
-        dictionary[key] is NSString value ? (string)value : null;
 }

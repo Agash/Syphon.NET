@@ -31,7 +31,7 @@ with OBS and its Syphon plugin installed.
 2. Receive it:
    ```csharp
    using SyphonServerDirectory directory = new();
-   SyphonServerDescription obs = await directory.WaitForServerAsync(s => s.AppName.Contains("OBS"));
+   SyphonServerDescription obs = await directory.WaitForServerAsync(s => s.ApplicationName.Contains("OBS"));
    using SyphonClient client = new(obs);
    await client.RunAsync((in SyphonFrame frame) => Console.WriteLine($"{frame.Width}x{frame.Height}"));
    ```

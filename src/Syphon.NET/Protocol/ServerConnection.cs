@@ -1,31 +1,35 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace Syphon.NET.Protocol;
 
-// A server's side of the messaging (SyphonServerConnectionManager.m). The server's port is named
-// after its UUID. A client registers for info (surface changes, name changes, retirement) and for
-// frames (a message per published frame); the server keeps a sender to each client's port.
+/// <summary>
+/// A server's side of the messaging (SyphonServerConnectionManager.m). Clients register at the server's port, for
+/// information (a new surface, a new name, the end) and for frames (a message for each one).
+/// </summary>
 internal sealed class ServerConnection : IDisposable
 {
+    // How long the end waits for the goodbyes to leave; a client that hangs does not hold up the application.
+    private static readonly TimeSpan _goodbyeTimeout = TimeSpan.FromSeconds(1);
+
     private readonly Lock _gate = new();
-    private readonly Dictionary<string, MessageSender> _infoClients =
-    [
-        with(StringComparer.Ordinal),
-    ];
-    private readonly Dictionary<string, MessageSender> _frameClients =
-    [
-        with(StringComparer.Ordinal),
-    ];
+    private readonly Dictionary<string, Client> _clients = [with(StringComparer.Ordinal)];
+    private readonly Action<bool> _clientsChanged;
     private readonly MessageReceiver _receiver;
     private uint _surfaceId;
-    private bool _alive = true;
+    private bool _hasClients;
+    private bool _closed;
 
-    public ServerConnection(string uuid)
+    /// <summary>Initializes a new instance of the <see cref="ServerConnection"/> class and opens the server's port.</summary>
+    /// <param name="serverId">The server's ID, the port's name.</param>
+    /// <param name="clientsChanged">
+    /// Told when the first client arrives and when the last one leaves, on the messaging queue or by
+    /// <see cref="Dispose"/>. It does not throw.
+    /// </param>
+    public ServerConnection(string serverId, Action<bool> clientsChanged)
     {
-        _receiver = MessageReceiver.TryCreate(uuid, OnMessage)
-            ?? throw new SyphonException($"The server's message port {uuid} could not be created.");
+        _clientsChanged = clientsChanged;
+        _receiver = new MessageReceiver(serverId, OnMessage);
     }
-
-    // Raised on the messaging queue when the first client arrives or the last one leaves.
-    public event Action<bool>? ClientsChanged;
 
     public bool HasClients
     {
@@ -33,217 +37,228 @@ internal sealed class ServerConnection : IDisposable
         {
             lock (_gate)
             {
-                return _infoClients.Count > 0;
+                return _hasClients;
             }
         }
     }
 
-    public void SetSurface(uint surfaceId)
+    /// <summary>Tells clients of a frame, and before it of the surface it is in when that is another one.</summary>
+    /// <returns>Whether the surface is another one.</returns>
+    public bool PublishFrame(uint surfaceId)
     {
         lock (_gate)
         {
+            bool isNewSurface = surfaceId != _surfaceId;
             _surfaceId = surfaceId;
-            foreach (MessageSender client in _infoClients.Values)
+            if (isNewSurface)
             {
-                client.Send((uint)ClientMessage.UpdateSurfaceId, NSNumber.FromUInt32(surfaceId));
+                using var id = NSNumber.FromUInt32(surfaceId);
+                SendInfo(ClientMessage.UpdateSurfaceId, id);
             }
-        }
-    }
 
-    public void PublishNewFrame()
-    {
-        lock (_gate)
-        {
-            foreach (MessageSender client in _frameClients.Values)
+            foreach (Client client in _clients.Values)
             {
-                client.Send((uint)ClientMessage.NewFrame, null);
+                if (client.WantsFrames)
+                {
+                    client.Sender.Send((uint)ClientMessage.NewFrame);
+                }
             }
+
+            return isNewSurface;
         }
     }
 
     public void SetName(string name)
     {
+        using NSString payload = new(name);
         lock (_gate)
         {
-            foreach (MessageSender client in _infoClients.Values)
-            {
-                client.Send((uint)ClientMessage.UpdateServerName, new NSString(name));
-            }
+            SendInfo(ClientMessage.UpdateServerName, payload);
         }
     }
 
-    // Tells every client the server is gone, and stops receiving.
+    /// <summary>Tells every client the server is gone, and closes the port.</summary>
+    [SuppressMessage(
+        "Usage",
+        "VSTHRD002:Avoid problematic synchronous waits",
+        Justification = "The goodbyes leave on queues of their own that need nothing from this thread, and the wait is short."
+    )]
     public void Dispose()
     {
-        bool hadClients;
+        Task[] goodbyes;
         lock (_gate)
         {
-            if (!_alive)
+            if (_closed)
             {
                 return;
             }
 
-            _alive = false;
-            hadClients = _infoClients.Count > 0;
-            foreach (MessageSender client in _infoClients.Values)
+            _closed = true;
+            SendInfo(ClientMessage.RetireServer);
+            foreach (Client client in _clients.Values)
             {
-                client.SendAndFlush((uint)ClientMessage.RetireServer, null);
+                client.Sender.Dispose();
             }
 
-            foreach (MessageSender client in _infoClients.Values.Union(_frameClients.Values))
-            {
-                client.Dispose();
-            }
-
-            _infoClients.Clear();
-            _frameClients.Clear();
+            goodbyes = [.. _clients.Values.Select(static client => client.Sender.Closed)];
+            _clients.Clear();
         }
 
         _receiver.Dispose();
-        if (hadClients)
-        {
-            ClientsChanged?.Invoke(false);
-        }
+        ReportClients();
+        _ = Task.WaitAll(goodbyes, _goodbyeTimeout);
     }
 
     private void OnMessage(uint type, NSObject? payload)
     {
-        if (payload is not NSString client)
+        if (payload is not NSString name)
         {
             return;
         }
 
+        string client = name;
         switch ((ServerMessage)type)
         {
             case ServerMessage.AddClientForInfo:
-                AddInfoClient(client);
-                break;
-            case ServerMessage.RemoveClientForInfo:
-                RemoveInfoClient(client);
+                Add(client, forFrames: false);
                 break;
             case ServerMessage.AddClientForFrames:
-                AddFrameClient(client);
+                Add(client, forFrames: true);
+                break;
+            case ServerMessage.RemoveClientForInfo:
+                Remove(client, forFrames: false);
                 break;
             case ServerMessage.RemoveClientForFrames:
-                RemoveFrameClient(client);
+                Remove(client, forFrames: true);
                 break;
             default:
+                // A message of a later protocol: it asks for something this server does not have.
                 break;
         }
+
+        ReportClients();
     }
 
-    private void AddInfoClient(string client)
-    {
-        bool first;
-        lock (_gate)
-        {
-            if (!_alive || _infoClients.ContainsKey(client))
-            {
-                return;
-            }
-
-            MessageSender? sender = MessageSender.TryCreate(client, PruneDeadClients);
-            if (sender is null)
-            {
-                return;
-            }
-
-            if (_surfaceId != 0)
-            {
-                sender.Send((uint)ClientMessage.UpdateSurfaceId, NSNumber.FromUInt32(_surfaceId));
-            }
-
-            first = _infoClients.Count == 0;
-            _infoClients[client] = sender;
-        }
-
-        if (first)
-        {
-            ClientsChanged?.Invoke(true);
-        }
-    }
-
-    private void RemoveInfoClient(string client)
-    {
-        bool last;
-        lock (_gate)
-        {
-            if (!_alive || !_infoClients.Remove(client, out MessageSender? sender))
-            {
-                return;
-            }
-
-            if (!_frameClients.ContainsKey(client))
-            {
-                sender.Dispose();
-            }
-
-            last = _infoClients.Count == 0;
-        }
-
-        if (last)
-        {
-            ClientsChanged?.Invoke(false);
-        }
-    }
-
-    private void AddFrameClient(string client)
+    [SuppressMessage(
+        "Reliability",
+        "CA2000:Dispose objects before losing scope",
+        Justification = "The sender goes with its client, which Remove, RemoveGoneClients or Dispose ends."
+    )]
+    private void Add(string name, bool forFrames)
     {
         lock (_gate)
         {
-            if (!_alive)
+            if (_closed)
             {
                 return;
             }
 
-            // The SDK reuses the info client's sender; a frame client without one gets its own.
-            MessageSender? sender = _infoClients.GetValueOrDefault(client)
-                ?? MessageSender.TryCreate(client, PruneDeadClients);
-            if (sender is null)
+            if (!_clients.TryGetValue(name, out Client? client))
             {
-                return;
+                var sender = MessageSender.TryCreate(name, RemoveGoneClients);
+                if (sender is null)
+                {
+                    return;
+                }
+
+                client = new Client(sender);
+                _clients.Add(name, client);
             }
 
-            _frameClients[client] = sender;
-            if (_surfaceId != 0)
+            if (forFrames)
             {
-                sender.Send((uint)ClientMessage.NewFrame, null);
+                client.WantsFrames = true;
+                if (_surfaceId != 0)
+                {
+                    // A surface that was published holds a frame.
+                    client.Sender.Send((uint)ClientMessage.NewFrame);
+                }
+            }
+            else
+            {
+                client.WantsInfo = true;
+                if (_surfaceId != 0)
+                {
+                    using var id = NSNumber.FromUInt32(_surfaceId);
+                    client.Sender.Send((uint)ClientMessage.UpdateSurfaceId, id);
+                }
             }
         }
     }
 
-    private void RemoveFrameClient(string client)
+    private void Remove(string name, bool forFrames)
     {
         lock (_gate)
         {
-            if (
-                _alive
-                && _frameClients.Remove(client, out MessageSender? sender)
-                && !_infoClients.ContainsKey(client)
+            if (!_clients.TryGetValue(name, out Client? client))
+            {
+                return;
+            }
+
+            client.WantsFrames &= !forFrames;
+            client.WantsInfo &= forFrames;
+            if (!client.WantsFrames && !client.WantsInfo)
+            {
+                _ = _clients.Remove(name);
+                client.Sender.Dispose();
+            }
+        }
+    }
+
+    // A message found a client's port gone: the client ended without saying so.
+    private void RemoveGoneClients()
+    {
+        lock (_gate)
+        {
+            foreach (
+                (string name, Client client) in _clients
+                    .Where(static c => c.Value.Sender.IsReceiverGone)
+                    .ToArray()
             )
             {
-                sender.Dispose();
+                _ = _clients.Remove(name);
+                client.Sender.Dispose();
+            }
+        }
+
+        ReportClients();
+    }
+
+    private void ReportClients()
+    {
+        bool hasClients;
+        lock (_gate)
+        {
+            hasClients = _clients.Values.Any(static client => client.WantsInfo);
+            if (hasClients == _hasClients)
+            {
+                return;
+            }
+
+            _hasClients = hasClients;
+        }
+
+        _clientsChanged(hasClients);
+    }
+
+    // Called holding the lock.
+    private void SendInfo(ClientMessage message, NSObject? payload = null)
+    {
+        foreach (Client client in _clients.Values)
+        {
+            if (client.WantsInfo)
+            {
+                client.Sender.Send((uint)message, payload);
             }
         }
     }
 
-    // A send found a client's port gone: the client died without unregistering.
-    private void PruneDeadClients()
+    private sealed class Client(MessageSender sender)
     {
-        string[] dead;
-        lock (_gate)
-        {
-            dead =
-            [
-                .. _infoClients.Where(static c => !c.Value.IsValid).Select(static c => c.Key),
-                .. _frameClients.Where(static c => !c.Value.IsValid).Select(static c => c.Key),
-            ];
-        }
+        public MessageSender Sender { get; } = sender;
 
-        foreach (string client in dead.Distinct())
-        {
-            RemoveFrameClient(client);
-            RemoveInfoClient(client);
-        }
+        public bool WantsInfo { get; set; }
+
+        public bool WantsFrames { get; set; }
     }
 }

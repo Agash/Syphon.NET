@@ -1,189 +1,153 @@
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 
 namespace Syphon.NET.Tests;
 
+/// <summary>The servers a directory lists, and what it reports as they come and go.</summary>
 [TestClass]
-public sealed class DirectoryTests
+[OSCondition(OperatingSystems.OSX)]
+public sealed class DirectoryTests(TestContext context)
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
-
-    public TestContext TestContext { get; set; } = null!;
-
     [TestMethod]
-    public async Task Server_IsAnnounced_Renamed_AndRetired()
+    public async Task AServer_IsAnnounced_Renamed_AndRetired()
     {
-        CancellationToken cancellationToken = TestContext.CancellationToken;
         using SyphonServerDirectory directory = new();
-        string name = Frames.UniqueName("directory");
-        TaskCompletionSource<SyphonServerDescription> announced = new(
-            TaskCreationOptions.RunContinuationsAsynchronously
+        SyphonServer server = new(Frames.UniqueName("directory"));
+        SyphonServerDescription first = server.Description;
+        Task<SyphonServerDescription> announced = Next(
+            h => directory.ServerAnnounced += h,
+            first.Id
         );
-        TaskCompletionSource<SyphonServerDescription> updated = new(
-            TaskCreationOptions.RunContinuationsAsynchronously
-        );
-        TaskCompletionSource<SyphonServerDescription> retired = new(
-            TaskCreationOptions.RunContinuationsAsynchronously
-        );
-        directory.ServerAnnounced += (_, s) => _ = s.Name == name && announced.TrySetResult(s);
-        directory.ServerUpdated += (_, s) => _ = updated.TrySetResult(s);
-        directory.ServerRetired += (_, s) => _ = retired.TrySetResult(s);
+        Task<SyphonServerDescription> updated = Next(h => directory.ServerUpdated += h, first.Id);
+        Task<SyphonServerDescription> retired = Next(h => directory.ServerRetired += h, first.Id);
 
-        SyphonServer server = new(name);
-        SyphonServerDescription seen = await announced.Task.WaitAsync(Timeout, cancellationToken);
-        Assert.AreEqual(server.Description, seen);
-        Assert.AreEqual(name, seen.Name);
-        Assert.IsTrue(seen.SharesIOSurfaces);
-        Assert.Contains(server.Description, directory.Servers);
+        Assert.AreEqual(first, await announced.Within(context.CancellationToken));
+        Assert.Contains(first, directory.Servers);
 
-        string renamed = Frames.UniqueName("directory renamed");
-        server.Name = renamed;
-        SyphonServerDescription update = await WaitForAsync(
-            updated,
-            s => s.Name == renamed,
-            cancellationToken
-        );
-        Assert.AreEqual(server.Description.Uuid, update.Uuid);
-        Assert.AreEqual(
-            renamed,
-            directory.Servers.Single(s => s.Uuid == server.Description.Uuid).Name
-        );
+        server.Name = Frames.UniqueName("directory renamed");
+        SyphonServerDescription second = await updated.Within(context.CancellationToken);
+        Assert.AreEqual(server.Description, second);
+        Assert.AreNotEqual(first, second);
+        Assert.Contains(second, directory.Servers);
+        Assert.DoesNotContain(first, directory.Servers);
 
         server.Dispose();
-        SyphonServerDescription gone = await WaitForAsync(
-            retired,
-            s => s.Uuid == seen.Uuid,
-            cancellationToken
-        );
-        Assert.AreEqual(seen.Uuid, gone.Uuid);
-        Assert.DoesNotContain(seen, directory.Servers);
+        Assert.AreEqual(second, await retired.Within(context.CancellationToken));
+        Assert.DoesNotContain(second, directory.Servers);
     }
 
     [TestMethod]
+    [SuppressMessage(
+        "Reliability",
+        "CA2025",
+        Justification = "The wait is over before the directory goes."
+    )]
     public async Task WaitForServerAsync_FindsListedAndLaterServers()
     {
-        CancellationToken cancellationToken = TestContext.CancellationToken;
         using SyphonServer early = new(Frames.UniqueName("early"));
         using SyphonServerDirectory directory = new();
-        SyphonServerDescription found = await directory
-            .WaitForServerAsync(s => s.Name == early.Name, cancellationToken)
-            .WaitAsync(Timeout, cancellationToken);
-        Assert.AreEqual(early.Description, found);
+        Assert.AreEqual(early.Description, await FindAsync(directory, early.Name));
 
-        string lateName = Frames.UniqueName("late");
-        Task<SyphonServerDescription> waiting = directory.WaitForServerAsync(
-            s => s.Name == lateName,
-            cancellationToken
-        );
+        string name = Frames.UniqueName("late");
+        Task<SyphonServerDescription> waiting = FindAsync(directory, name);
         Assert.IsFalse(waiting.IsCompleted);
-        using SyphonServer late = new(lateName);
-        Assert.AreEqual(late.Description, await waiting.WaitAsync(Timeout, cancellationToken));
+        using SyphonServer late = new(name);
+        Assert.AreEqual(late.Description, await waiting);
     }
 
     [TestMethod]
-    public async Task WatchAsync_StartsWithTheCurrentSet_AndFollowsChanges()
+    public async Task WatchAsync_StartsWithTheList_AndFollowsChanges()
     {
-        CancellationToken cancellationToken = TestContext.CancellationToken;
         using SyphonServerDirectory directory = new();
-        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken
-        );
-        stop.CancelAfter(Timeout);
-        string name = Frames.UniqueName("watch");
-        SyphonServer? server = null;
-        bool listed = false;
-        try
+        await using IAsyncEnumerator<ImmutableArray<SyphonServerDescription>> lists = directory
+            .WatchAsync(context.CancellationToken)
+            .GetAsyncEnumerator(context.CancellationToken);
+        Assert.IsTrue(await lists.MoveNextAsync());
+
+        using (SyphonServer server = new(Frames.UniqueName("watch")))
         {
-            await foreach (
-                ImmutableArray<SyphonServerDescription> servers in directory.WatchAsync(stop.Token)
-            )
-            {
-                bool present = servers.Any(s => s.Name == name);
-                if (server is null)
-                {
-                    Assert.IsFalse(present);
-                    server = new(name);
-                }
-                else if (present)
-                {
-                    listed = true;
-                    server.Dispose();
-                }
-                else if (listed)
-                {
-                    break;
-                }
-            }
-        }
-        finally
-        {
-            server?.Dispose();
+            SyphonServerDescription description = server.Description;
+            await UntilAsync(lists, servers => servers.Contains(description));
         }
 
-        Assert.IsTrue(listed);
-        Assert.IsFalse(stop.IsCancellationRequested, "the server's retirement never arrived");
+        await UntilAsync(lists, static servers =>
+            !servers.Any(static s => s.Name.Contains(" watch ", StringComparison.Ordinal))
+        );
     }
 
     [TestMethod]
-    public async Task Disposal_EndsWatchers_AndRefusesUse()
+    public async Task Disposal_EndsWaitsAndWatches_AndRefusesUse()
     {
         SyphonServerDirectory directory = new();
-        IAsyncEnumerator<ImmutableArray<SyphonServerDescription>> watcher = directory
-            .WatchAsync(TestContext.CancellationToken)
-            .GetAsyncEnumerator(TestContext.CancellationToken);
-        Assert.IsTrue(await watcher.MoveNextAsync());
-        directory.Dispose();
-        directory.Dispose();
-        Assert.IsFalse(
-            await watcher.MoveNextAsync().AsTask().WaitAsync(Timeout, TestContext.CancellationToken)
+        await using IAsyncEnumerator<ImmutableArray<SyphonServerDescription>> lists = directory
+            .WatchAsync(context.CancellationToken)
+            .GetAsyncEnumerator(context.CancellationToken);
+        Assert.IsTrue(await lists.MoveNextAsync());
+        Task<SyphonServerDescription> waiting = directory.WaitForServerAsync(
+            static _ => false,
+            context.CancellationToken
         );
-        await watcher.DisposeAsync();
-        _ = Assert.ThrowsExactly<ObjectDisposedException>(directory.Refresh);
-        _ = Assert.ThrowsExactly<ObjectDisposedException>(() => directory.WatchAsync());
+
+        directory.Dispose();
+        directory.Dispose();
+
+        await UntilEndAsync(lists);
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() =>
+            waiting.Within(context.CancellationToken)
+        );
+        Assert.ThrowsExactly<ObjectDisposedException>(directory.Refresh);
+        Assert.ThrowsExactly<ObjectDisposedException>(() =>
+            directory.WatchAsync(context.CancellationToken)
+        );
     }
 
-    [TestMethod]
-    public async Task FrameworkServer_IsListed_AndLeavesWhenItStops()
-    {
-        SyphonPeer.Require();
-        CancellationToken cancellationToken = TestContext.CancellationToken;
-        using SyphonServerDirectory directory = new();
-        string name = Frames.UniqueName("framework listed");
-        SyphonServerDescription found;
-        await using (
-            SyphonPeer peer = await SyphonPeer.StartServerAsync(name, 32, 32, cancellationToken)
-        )
-        {
-            found = await directory
-                .WaitForServerAsync(s => s.Name == name, cancellationToken)
-                .WaitAsync(Timeout, cancellationToken);
-            Assert.IsTrue(found.SharesIOSurfaces);
-            Assert.IsFalse(string.IsNullOrEmpty(found.Uuid));
-        }
-
-        await WaitUntilAsync(() => !directory.Servers.Contains(found), cancellationToken);
-    }
-
-    private static async Task<SyphonServerDescription> WaitForAsync(
-        TaskCompletionSource<SyphonServerDescription> first,
-        Func<SyphonServerDescription, bool> match,
-        CancellationToken cancellationToken
+    private static Task<SyphonServerDescription> Next(
+        Action<EventHandler<SyphonServerDescription>> subscribe,
+        string id
     )
     {
-        SyphonServerDescription seen = await first.Task.WaitAsync(Timeout, cancellationToken);
-        Assert.IsTrue(match(seen), $"unexpected event for {seen}");
-        return seen;
+        TaskCompletionSource<SyphonServerDescription> next = new(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        subscribe(
+            (_, server) =>
+            {
+                if (string.Equals(server.Id, id, StringComparison.Ordinal))
+                {
+                    next.TrySetResult(server);
+                }
+            }
+        );
+        return next.Task;
     }
 
-    private static async Task WaitUntilAsync(
-        Func<bool> condition,
-        CancellationToken cancellationToken
+    private Task<SyphonServerDescription> FindAsync(SyphonServerDirectory directory, string name) =>
+        directory
+            .WaitForServerAsync(
+                s => string.Equals(s.Name, name, StringComparison.Ordinal),
+                context.CancellationToken
+            )
+            .Within(context.CancellationToken);
+
+    private async Task UntilAsync(
+        IAsyncEnumerator<ImmutableArray<SyphonServerDescription>> lists,
+        Func<ImmutableArray<SyphonServerDescription>, bool> condition
     )
     {
-        DateTime deadline = DateTime.UtcNow + Timeout;
-        while (!condition())
+        while (!condition(lists.Current))
         {
-            Assert.IsLessThan(deadline, DateTime.UtcNow, "timed out");
-            await Task.Delay(20, cancellationToken);
+            Assert.IsTrue(await lists.MoveNextAsync().AsTask().Within(context.CancellationToken));
         }
+    }
+
+    private async Task UntilEndAsync(
+        IAsyncEnumerator<ImmutableArray<SyphonServerDescription>> lists
+    )
+    {
+        bool more;
+        do
+        {
+            more = await lists.MoveNextAsync().AsTask().Within(context.CancellationToken);
+        } while (more);
     }
 }

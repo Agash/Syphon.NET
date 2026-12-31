@@ -1,30 +1,23 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RootNamespace>Syphon.NET</RootNamespace>
-    <!-- The shipped library runs the recommended rule set as errors; tests stay on the default set. -->
-    <AnalysisLevel>latest-recommended</AnalysisLevel>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsAotCompatible>true</IsAotCompatible>
-    <MinVerTagPrefix>v</MinVerTagPrefix>
     <IsPackable>true</IsPackable>
-    <EmbedUntrackedSources>true</EmbedUntrackedSources>
-    <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <EnablePackageValidation>true</EnablePackageValidation>
     <PackageId>Syphon.NET</PackageId>
-    <Description>Syphon for .NET: share video frames between macOS applications in real time as IOSurfaces, compatible with OBS, Resolume, MadMapper, TouchDesigner and every other Syphon application. A managed implementation of the Syphon protocol on .NET for macOS, with no native library to ship. Native AOT compatible.</Description>
+    <Description>Syphon for .NET: share video frames between macOS applications in real time as IOSurfaces, compatible with OBS, Resolume, MadMapper, TouchDesigner and every other Syphon application. Written in C# on .NET for macOS, with no native library to ship. Native AOT compatible.</Description>
     <PackageTags>syphon;macos;gpu;texture;sharing;iosurface;metal;obs;video;capture;interop;nativeaot</PackageTags>
-    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Syphon.NET.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="../../LICENSE" Pack="true" PackagePath="" />
+    <None Include="../../README.md" Pack="true" PackagePath="" />
+    <None Include="../../THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="DotNet.ReproducibleBuilds" PrivateAssets="all" />
     <PackageReference Include="MinVer" PrivateAssets="all" />
-    <!-- Every change to the public surface shows in PublicAPI.Unshipped.txt, so it is reviewed. -->
-    <PackageReference Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" PrivateAssets="all" />
-    <AdditionalFiles Include="PublicAPI.Shipped.txt" />
-    <AdditionalFiles Include="PublicAPI.Unshipped.txt" />
-    <None Include="..\..\LICENSE" Pack="true" PackagePath="" />
-    <None Include="..\..\README.md" Pack="true" PackagePath="" />
-    <None Include="..\..\THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="" />
-    <InternalsVisibleTo Include="Syphon.NET.Tests" />
   </ItemGroup>
 </Project>

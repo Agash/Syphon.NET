@@ -14,11 +14,10 @@ Microsoft's macOS bindings (Foundation, CoreFoundation, IOSurface, Metal). It is
 both directions against the Syphon framework running in a separate process.
 
 - Native AOT compatible, with no native dependencies.
-- Borrowed frames are the server's own surface: receiving costs no copy.
+- A received frame is the server's own surface, so receiving costs no copy.
 - Zero-copy publishing: render straight into the server's surface.
-- Frames and messages travel on threads of their own; only discovery uses the main run loop.
-
-> **Alpha.** Expect breaking changes before 1.0.
+- Frames and messages never wait for the main thread; only finding servers uses its run loop.
+- A client that hangs costs a server one waiting message of each kind.
 
 ## Requirements
 
@@ -63,8 +62,8 @@ using (SyphonServerFrame frame = server.BeginFrame(1920, 1080))
 {
     Render(frame.CreateTexture(device), commandBuffer);
     commandBuffer.EncodeSignal(rendered, ++value);
-    commandBuffer.Commit();
     frame.Publish(rendered, value);
+    commandBuffer.Commit();
 }
 ```
 
@@ -79,11 +78,9 @@ orientation to tell the two apart. OBS samples every Syphon surface as OpenGL's,
 (this one, and the framework's own) upside down; turn the source upright in OBS with
 **Transform, Flip Vertical**.
 
-`SyphonServerOptions`, `SyphonClientOptions` and the `SyphonServerDirectory` constructor take an
-`ILoggerFactory`, and the directory a `TimeProvider` for its announce timeouts: servers log starting, renames, surface changes and retiring; clients log connecting
-and losing their server; directories log servers coming and going. Every failure is logged where it
-happens, including exceptions from your event handlers, which are not allowed to stop the main run
-loop.
+The options of servers, clients and directories take an `ILoggerFactory`. Servers log starting, renames,
+surface changes and stopping; clients log connecting and losing their server; directories log servers
+coming and going. An exception from one of your event handlers is logged too and stops nothing else.
 
 ## Find servers
 
@@ -91,9 +88,9 @@ loop.
 using SyphonServerDirectory directory = new();
 
 foreach (SyphonServerDescription s in directory.Servers)
-    Console.WriteLine($"{s.Name} ({s.AppName})");
+    Console.WriteLine($"{s.Name} ({s.ApplicationName})");
 
-SyphonServerDescription obs = await directory.WaitForServerAsync(s => s.AppName == "OBS", cancellationToken);
+SyphonServerDescription obs = await directory.WaitForServerAsync(s => s.ApplicationName == "OBS", cancellationToken);
 
 await foreach (var servers in directory.WatchAsync(cancellationToken))
     Show(servers); // each time a server starts, stops or is renamed
@@ -113,7 +110,7 @@ An AppKit or MAUI application serves it already. A console or server host hands 
 return SyphonMainLoop.Run(async () =>
 {
     using SyphonServerDirectory directory = new();
-    SyphonServerDescription obs = await directory.WaitForServerAsync(s => s.AppName == "OBS");
+    SyphonServerDescription obs = await directory.WaitForServerAsync(s => s.ApplicationName == "OBS");
     // ...
     return 0;
 });
@@ -124,8 +121,8 @@ running when it started. Frames and client connections need no run loop.
 
 ## Receive
 
-Frames are borrowed: `SyphonFrame` is the server's surface, valid until disposed. Read it
-(`CopyPixelsTo`), use it on the GPU (`CreateTexture`), or keep a copy (`Retain`):
+`SyphonFrame` is the server's surface, valid until disposed. Read it (`CopyPixelsTo`), use it on the GPU
+(`CreateTexture`), or keep a copy (`CopyAsync`):
 
 ```csharp
 using SyphonClient client = new(obs);
@@ -133,7 +130,7 @@ using SyphonClient client = new(obs);
 await client.RunAsync((in SyphonFrame frame) =>
 {
     IMTLTexture texture = frame.CreateTexture(device); // the server's surface, no copy
-    Console.WriteLine($"#{frame.FrameNumber} {frame.Width}x{frame.Height}");
+    Console.WriteLine($"#{frame.Number} {frame.Width}x{frame.Height}");
 }, cancellationToken);
 ```
 
@@ -141,16 +138,19 @@ Frames are the server's surface as it wrote it, as the Syphon framework's Metal 
 top row first from a Metal server, bottom row first from an OpenGL one. Syphon carries no orientation, so
 a receiver that shows OpenGL servers upright flips them itself, by choice per server.
 
-`RunAsync` delivers each new frame as the server announces it, on a thread of its own, and returns when
-the server retires. For a loop of your own, `TryReceive` borrows the current frame:
+`RunAsync` delivers each new frame as the server announces it, on the thread pool, and completes when
+the server stops. For a loop of your own, `TryReceive` takes the current frame:
 
 ```csharp
-if (client.HasNewFrame && client.TryReceive(out SyphonFrame frame) == SyphonReceiveResult.Received)
+if (client.HasNewFrame && client.TryReceive(out SyphonFrame frame))
 {
+    Task<SyphonFrameCopy> copying;
     using (frame)
     {
-        using SyphonFrameLease kept = frame.Retain(); // a copy that outlives the borrow
+        copying = frame.CopyAsync(); // on the GPU, into a surface of the client's own
     }
+
+    using SyphonFrameCopy copy = await copying;
 }
 ```
 
@@ -169,7 +169,7 @@ client. `frame.Surface` is Microsoft's `IOSurface` binding, ready for VideoToolb
 | `SyphonServerDirectory sharedDirectory`, `servers` | `new SyphonServerDirectory()`, `Servers` |
 | `SyphonServerAnnounceNotification` and friends | `ServerAnnounced`, `ServerUpdated`, `ServerRetired` |
 | `SyphonMetalClient initWithServerDescription:device:options:newFrameHandler:` | `new SyphonClient(description)`, `RunAsync` |
-| `newFrameImage`, `hasNewFrame`, `isValid` | `TryReceive`, `HasNewFrame`, `IsValid` |
+| `newFrameImage`, `hasNewFrame`, `isValid` | `TryReceive`, `HasNewFrame`, `IsServerRunning` |
 | `SyphonServerOptionIsPrivate` | `SyphonServerOptions.IsPrivate` |
 
 ## Building from source
@@ -181,9 +181,8 @@ dotnet build Syphon.NET.slnx
 dotnet test --solution Syphon.NET.slnx
 ```
 
-The interop tests run the Syphon framework through [syphon-python](https://github.com/cansik/syphon-python);
-see [CONTRIBUTING.md](CONTRIBUTING.md). The Syphon framework in `external/Syphon-Framework` is the
-protocol reference; nothing from it ships.
+The interop tests build the Syphon framework in `external/Syphon-Framework`, which is also the protocol
+reference; nothing from it ships. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

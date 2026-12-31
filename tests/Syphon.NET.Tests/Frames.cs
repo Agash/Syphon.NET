@@ -1,204 +1,77 @@
-using System.Diagnostics;
+using System.Buffers.Binary;
 
 namespace Syphon.NET.Tests;
 
-// Frame content shared with the syphon-python peer (tests/interop/syphon_peer.py pattern): BGRA bytes
-// whose first pixel carries the frame index.
+/// <summary>Frames the tests and the framework peer publish: BGRA rows whose first pixel is the frame's number.</summary>
 internal static class Frames
 {
-    public static byte[] Pattern(uint frame, int width, int height)
+    // SAFETY: rows are read and written inside the size a locked surface reports.
+    public const int Width = 64;
+    public const int Height = 48;
+
+    public static byte[] Pattern(uint frame, int width = Width, int height = Height)
     {
         byte[] pixels = new byte[width * height * 4];
         for (int y = 0; y < height; y++)
         {
             for (int x = 0; x < width; x++)
             {
-                int p = ((y * width) + x) * 4;
-                pixels[p] = (byte)((x * 7) + (frame * 29));
-                pixels[p + 1] = (byte)((y * 13) + (frame * 31));
-                pixels[p + 2] = (byte)((x ^ y) + (frame * 37));
-                pixels[p + 3] = 255;
+                Span<byte> pixel = pixels.AsSpan(((y * width) + x) * 4, 4);
+                pixel[0] = (byte)((x * 7) + (frame * 29));
+                pixel[1] = (byte)((y * 13) + (frame * 31));
+                pixel[2] = (byte)((x ^ y) + (frame * 37));
+                pixel[3] = byte.MaxValue;
             }
         }
 
-        _ = BitConverter.TryWriteBytes(pixels, frame);
+        BinaryPrimitives.WriteUInt32LittleEndian(pixels, frame);
         return pixels;
     }
 
-    public static uint Index(ReadOnlySpan<byte> pixels) => BitConverter.ToUInt32(pixels);
-
-    public static ulong Fnv1a(ReadOnlySpan<byte> data)
-    {
-        ulong hash = 14695981039346656037;
-        foreach (byte b in data)
-        {
-            hash = (hash ^ b) * 1099511628211;
-        }
-
-        return hash;
-    }
+    public static uint Index(ReadOnlySpan<byte> pixels) =>
+        BinaryPrimitives.ReadUInt32LittleEndian(pixels);
 
     public static byte[] Read(in SyphonFrame frame)
     {
         byte[] pixels = new byte[frame.Width * frame.Height * 4];
-        _ = frame.CopyPixelsTo(pixels);
+        Assert.AreEqual(pixels.Length, frame.CopyPixelsTo(pixels));
         return pixels;
     }
 
-    public static string UniqueName(string what) =>
-        $"Syphon.NET {what} {Environment.ProcessId}-{Guid.NewGuid():N}";
-}
-
-// The Syphon framework in another process, through syphon-python (tests/interop/syphon_peer.py): the
-// independent implementation the interop tests check Syphon.NET against. The Python is found through
-// SYPHON_PYTHON, else ~/syphon-venv.
-internal sealed class SyphonPeer : IAsyncDisposable
-{
-    private readonly Process _process;
-
-    private SyphonPeer(Process process) => _process = process;
-
-    public static string Python { get; } =
-        Environment.GetEnvironmentVariable("SYPHON_PYTHON")
-        ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "syphon-venv",
-            "bin",
-            "python"
-        );
-
-    public static void Require()
+    public static byte[] Read(IOSurface.IOSurface surface)
     {
-        if (!File.Exists(Python) || !File.Exists(Script))
+        int rowBytes = (int)surface.Width * 4;
+        byte[] pixels = new byte[rowBytes * (int)surface.Height];
+        Assert.AreEqual(0, surface.Lock(IOSurface.IOSurfaceLockOptions.ReadOnly));
+        for (int y = 0; y < (int)surface.Height; y++)
         {
-            Assert.Fail(
-                $"The syphon-python peer is not available ({Python}, {Script}); see CONTRIBUTING.md."
-            );
+            Row(surface, y, rowBytes).CopyTo(pixels.AsSpan(y * rowBytes));
         }
+
+        Assert.AreEqual(0, surface.Unlock(IOSurface.IOSurfaceLockOptions.ReadOnly));
+        return pixels;
     }
 
-    public static async Task<SyphonPeer> StartServerAsync(
-        string name,
-        int width,
-        int height,
-        CancellationToken cancellationToken
-    )
+    public static void Write(IOSurface.IOSurface surface, ReadOnlySpan<byte> pixels)
     {
-        Process process = Start("server", name, width.ToString(), height.ToString());
-        SyphonPeer peer = new(process);
-        string? line = await process.StandardOutput.ReadLineAsync(cancellationToken);
-        if (line != "READY")
+        int rowBytes = (int)surface.Width * 4;
+        Assert.AreEqual(0, surface.Lock(default));
+        for (int y = 0; y < (int)surface.Height; y++)
         {
-            await peer.DisposeAsync();
-            Assert.Fail(
-                $"The Syphon framework server did not start: {line} {await process.StandardError.ReadToEndAsync(cancellationToken)}"
-            );
+            pixels.Slice(y * rowBytes, rowBytes).CopyTo(Row(surface, y, rowBytes));
         }
 
-        // Keep reading so the pipe never fills and blocks the server.
-        _ = Task.Run(
-            () => process.StandardOutput.ReadToEndAsync(CancellationToken.None),
-            CancellationToken.None
-        );
-        return peer;
+        Assert.AreEqual(0, surface.Unlock(default));
     }
 
-    public static async Task<(
-        int ExitCode,
-        List<(uint Index, int Width, int Height, ulong Hash)> Frames,
-        string Output
-    )> ReceiveAsync(string name, int frames, TimeSpan timeout, CancellationToken cancellationToken)
+    /// <summary>A server name no other test and no other run uses.</summary>
+    public static string UniqueName(string what) => $"Syphon.NET {what} {Guid.NewGuid():N}";
+
+    private static Span<byte> Row(IOSurface.IOSurface surface, int y, int length)
     {
-        using Process process = Start(
-            "client",
-            name,
-            frames.ToString(),
-            timeout.TotalSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture)
-        );
-        string output = await process.StandardOutput.ReadToEndAsync(cancellationToken);
-        string errors = await process.StandardError.ReadToEndAsync(cancellationToken);
-        await process.WaitForExitAsync(cancellationToken);
-        List<(uint, int, int, ulong)> received = [];
-        foreach (
-            string line in output.Split(
-                '\n',
-                StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries
-            )
-        )
+        unsafe
         {
-            string[] parts = line.Split(' ');
-            if (parts[0] == "FRAME")
-            {
-                received.Add(
-                    (
-                        uint.Parse(parts[1]),
-                        int.Parse(parts[2]),
-                        int.Parse(parts[3]),
-                        ulong.Parse(parts[4])
-                    )
-                );
-            }
+            return new Span<byte>((byte*)surface.BaseAddress + (y * surface.BytesPerRow), length);
         }
-
-        return (process.ExitCode, received, output + errors);
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        if (!_process.HasExited)
-        {
-            _process.StandardInput.Close();
-            using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
-            try
-            {
-                await _process.WaitForExitAsync(timeout.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                // The server did not leave on its own; a test must not hang on it.
-                _process.Kill();
-            }
-        }
-
-        _process.Dispose();
-    }
-
-    private static string Script { get; } = FindScript();
-
-    private static Process Start(params string[] arguments)
-    {
-        ProcessStartInfo start = new(Python)
-        {
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        start.ArgumentList.Add(Script);
-        foreach (string argument in arguments)
-        {
-            start.ArgumentList.Add(argument);
-        }
-
-        return Process.Start(start)
-            ?? throw new InvalidOperationException("The syphon-python peer did not start.");
-    }
-
-    private static string FindScript()
-    {
-        for (
-            string? dir = AppContext.BaseDirectory;
-            dir is not null;
-            dir = Path.GetDirectoryName(dir)
-        )
-        {
-            string candidate = Path.Combine(dir, "tests", "interop", "syphon_peer.py");
-            if (File.Exists(candidate))
-            {
-                return candidate;
-            }
-        }
-
-        return "syphon_peer.py";
     }
 }

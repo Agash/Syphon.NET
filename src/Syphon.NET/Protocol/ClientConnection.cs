@@ -1,222 +1,184 @@
-using System.Runtime.InteropServices;
-using ObjCRuntime;
+using System.Diagnostics.CodeAnalysis;
+using Syphon.NET.Graphics;
 
 namespace Syphon.NET.Protocol;
 
-// A client's side of the messaging (SyphonClientConnectionManager.m). The client opens a port of its
-// own, registers with the server's port for info and frames, and follows the surface the server
-// names. A frame is new when the server announces one, which it does once the frame is in the
-// surface, or when the surface changes.
-//
-// A server tells its registered clients it is retiring, but registering is a message the server reads
-// later: one that retires first never knows this client and only says so in the retire notification
-// every Syphon application sees. The connection follows that notification too, so a client made just
-// before its server went away still learns it is gone.
-internal sealed partial class ClientConnection : IDisposable
+/// <summary>
+/// A client's side of the messaging (SyphonClientConnectionManager.m). It opens a port of its own, registers it at the
+/// server's, and follows the surface and the frames the server names.
+/// </summary>
+/// <remarks>
+/// A server tells its registered clients that it stops, but a registration is a message it reads later: one that stops
+/// first never knows this client. The connection therefore also follows the notification every Syphon application sees.
+/// </remarks>
+internal sealed class ClientConnection : IDisposable
 {
     private readonly Lock _gate = new();
-    private readonly string _uuid = SyphonProtocol.CreateUuid();
-    private readonly string _serverUuid;
+    private readonly string _serverId;
+    private readonly IClientConnectionEvents _events;
     private readonly MessageReceiver _receiver;
+    private readonly MessageSender? _server;
+    private readonly IDisposable _notifications;
     private uint _surfaceId;
-    private IOSurface.IOSurface? _surface;
-    private long _frame;
-    private bool _serverActive = true;
-    private bool _disposed;
-    private readonly IDisposable _retirements;
+    private SharedSurface? _surface;
+    private long _frameNumber;
+    private bool _serverRunning;
 
-    public ClientConnection(string serverUuid)
+    /// <summary>Initializes a new instance of the <see cref="ClientConnection"/> class and registers it at a server.</summary>
+    /// <param name="serverId">The server's ID, its port's name.</param>
+    /// <param name="events">Told what the server does.</param>
+    public ClientConnection(string serverId, IClientConnectionEvents events)
     {
-        _serverUuid = serverUuid;
-        _retirements = NotificationHub.Subscribe(OnNotification);
-        _receiver = MessageReceiver.TryCreate(_uuid, OnMessage)
-            ?? throw new SyphonException(
-                $"The client's message port {_uuid} could not be created."
-            );
-        using MessageSender? server = MessageSender.TryCreate(serverUuid);
-        if (server is null)
-        {
-            _serverActive = false;
-            return;
-        }
-
-        server.Send((uint)ServerMessage.AddClientForInfo, new NSString(_uuid));
-        server.SendAndFlush((uint)ServerMessage.AddClientForFrames, new NSString(_uuid));
+        _serverId = serverId;
+        _events = events;
+        string id = SyphonProtocol.CreateId();
+        _server = MessageSender.TryCreate(serverId);
+        _serverRunning = _server is not null;
+        _receiver = new MessageReceiver(id, OnMessage);
+        _notifications = NotificationHub.Subscribe(OnNotification);
+        Id = new NSString(id);
+        _server?.Send((uint)ServerMessage.AddClientForInfo, Id);
+        _server?.Send((uint)ServerMessage.AddClientForFrames, Id);
     }
 
-    // Raised on the messaging queue for every frame the server publishes.
-    public event Action? NewFrame;
-
-    // Raised on the messaging queue when the server retires.
-    public event Action? Retired;
-
-    // Raised on the messaging queue when the server is renamed.
-    public event Action<string>? Renamed;
-
-    public bool IsServerActive
+    public bool IsServerRunning
     {
         get
         {
             lock (_gate)
             {
-                return _serverActive;
+                return _serverRunning;
             }
         }
     }
 
-    // The current frame number, advanced by each frame the server announces and each new surface; 0
-    // before the first surface.
+    /// <summary>Gets the number of the server's current frame, counted from this client's first; 0 before that.</summary>
     public long FrameNumber
     {
         get
         {
             lock (_gate)
             {
-                return SurfaceHavingLock() is null ? 0 : _frame;
+                return _serverRunning ? _frameNumber : 0;
             }
         }
     }
 
-    // The surface frames are in, or null before the server has published.
-    public IOSurface.IOSurface? Surface
-    {
-        get
-        {
-            lock (_gate)
-            {
-                return SurfaceHavingLock();
-            }
-        }
-    }
+    private NSString Id { get; }
 
-    public void Dispose()
+    /// <summary>Holds the surface with the current frame; the caller releases it.</summary>
+    public bool TryHoldFrame([NotNullWhen(true)] out SharedSurface? surface, out long frameNumber)
     {
-        bool active;
         lock (_gate)
         {
-            if (_disposed)
+            frameNumber = _frameNumber;
+            surface = null;
+            if (!_serverRunning || _frameNumber == 0 || _surfaceId == 0)
             {
-                return;
+                return false;
             }
 
-            _disposed = true;
-            active = _serverActive;
-            _serverActive = false;
-            _surface?.Dispose();
-            _surface = null;
+            // Looked up when it is first wanted. A server that has already gone on to another surface may have freed
+            // this one; its next message names the new one.
+            _surface ??= SharedSurface.Find(_surfaceId);
+            surface = _surface?.Hold();
+            return surface is not null;
         }
-
-        if (active)
-        {
-            using MessageSender? server = MessageSender.TryCreate(_serverUuid);
-            if (server is not null)
-            {
-                server.Send((uint)ServerMessage.RemoveClientForFrames, new NSString(_uuid));
-                server.SendAndFlush((uint)ServerMessage.RemoveClientForInfo, new NSString(_uuid));
-            }
-        }
-
-        _retirements.Dispose();
-        _receiver.Dispose();
     }
 
-    // For tests: a message as the port delivers it on the messaging queue.
-    internal void DeliverForTest(ClientMessage type, NSObject? payload) =>
-        OnMessage((uint)type, payload);
-
-    private IOSurface.IOSurface? SurfaceHavingLock()
+    /// <summary>Leaves the server. Nothing is reported once this returned, except to a caller inside a report.</summary>
+    public void Dispose()
     {
-        if (_surface is null && _surfaceId != 0)
+        lock (_gate)
         {
-            // IOSurfaceLookup returns a +1 reference; the wrapper takes it over.
-            nint handle = IOSurfaceLookup(_surfaceId);
-            _surface =
-                handle == 0
-                    ? null
-                    : Runtime.GetINativeObject<IOSurface.IOSurface>(handle, owns: true);
+            _serverRunning = false;
+            DropSurface();
         }
 
-        return _surface;
+        _notifications.Dispose();
+        _server?.Send((uint)ServerMessage.RemoveClientForFrames, Id);
+        _server?.Send((uint)ServerMessage.RemoveClientForInfo, Id);
+        _server?.Dispose();
+        _receiver.Dispose();
+        Id.Dispose();
     }
 
-    private void OnMessage(uint type, NSObject? payload)
+    /// <summary>A message as the port delivers it on the messaging queue.</summary>
+    internal void OnMessage(uint type, NSObject? payload)
     {
         switch ((ClientMessage)type)
         {
             case ClientMessage.NewFrame:
                 lock (_gate)
                 {
-                    if (_disposed)
+                    if (!_serverRunning)
                     {
                         return;
                     }
 
-                    _frame++;
+                    _frameNumber++;
                 }
 
-                NewFrame?.Invoke();
+                _events.OnFrame();
                 break;
             case ClientMessage.UpdateSurfaceId when payload is NSNumber id:
                 lock (_gate)
                 {
                     _surfaceId = id.UInt32Value;
-                    _frame++;
-                    _surface?.Dispose();
-                    _surface = null;
+                    DropSurface();
                 }
 
                 break;
             case ClientMessage.UpdateServerName when payload is NSString name:
-                lock (_gate)
+                if (IsServerRunning)
                 {
-                    if (_disposed)
-                    {
-                        return;
-                    }
+                    _events.OnRenamed(name);
                 }
 
-                Renamed?.Invoke(name);
                 break;
             case ClientMessage.RetireServer:
                 Retire();
                 break;
             default:
+                // A message of a later protocol, or one without the payload its type has.
                 break;
         }
     }
 
-    private void OnNotification(string name, NSDictionary? userInfo)
+    private void OnNotification(string name, NSDictionary? description)
     {
         if (
-            name == SyphonProtocol.Retire
-            && userInfo is not null
-            && new SyphonServerDescription(userInfo).Uuid == _serverUuid
+            string.Equals(name, SyphonProtocol.Retire, StringComparison.Ordinal)
+            && description is not null
+            && ServerDescriptionDictionary.TryRead(description, out SyphonServerDescription? server)
+            && string.Equals(server.Id, _serverId, StringComparison.Ordinal)
         )
         {
             Retire();
         }
     }
 
-    // Once, whichever of the server's message and the retire notification comes first.
+    // Once, whichever of the server's message and the notification comes first.
     private void Retire()
     {
         lock (_gate)
         {
-            if (!_serverActive)
+            if (!_serverRunning)
             {
                 return;
             }
 
-            _serverActive = false;
-            _surface?.Dispose();
-            _surface = null;
+            _serverRunning = false;
+            DropSurface();
         }
 
-        Retired?.Invoke();
+        _events.OnServerRetired();
     }
 
-    // Not in Microsoft's IOSurface binding: the global lookup by ID, which Syphon's surfaces are
-    // created for (kIOSurfaceIsGlobal).
-    [LibraryImport("/System/Library/Frameworks/IOSurface.framework/IOSurface")]
-    private static partial nint IOSurfaceLookup(uint surfaceId);
+    // Called holding the lock.
+    private void DropSurface()
+    {
+        _surface?.Release();
+        _surface = null;
+    }
 }

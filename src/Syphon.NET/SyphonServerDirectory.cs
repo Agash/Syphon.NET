@@ -1,59 +1,68 @@
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using CoreFoundation;
-using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 using Syphon.NET.Protocol;
 
 namespace Syphon.NET;
 
 /// <summary>
-/// The Syphon servers on this machine, kept current from the announcements servers make. The
-/// announcements arrive through the main thread's run loop, which an AppKit or MAUI application serves
-/// and a console host serves with <see cref="SyphonMainLoop"/>.
+/// The Syphon servers on this computer, kept current from the announcements they make. Those arrive through the main
+/// thread's run loop, which an AppKit or MAUI application serves and a console host serves with
+/// <see cref="SyphonMainLoop"/>.
 /// </summary>
 /// <remarks>
-/// As the Syphon framework's directory does, it checks that the servers it lists are alive whenever
-/// any application asks servers to announce themselves, and drops those that do not answer.
+/// As in the Syphon framework, whenever any application asks servers to announce themselves, the ones listed that do not
+/// answer are dropped.
 /// </remarks>
+[SuppressMessage(
+    "Design",
+    "CA1003:Use generic event handler instances",
+    Justification = "The events hand over one value, and EventHandler<T> takes any type: a class around it would only be unwrapped again."
+)]
 public sealed partial class SyphonServerDirectory : IDisposable
 {
-    private readonly ILogger<SyphonServerDirectory> _logger;
+    private readonly ILogger _logger;
     private readonly Lock _gate = new();
-    private readonly IDisposable _subscription;
     private readonly List<Channel<ImmutableArray<SyphonServerDescription>>> _watchers = [];
+    private readonly IDisposable _notifications;
+    private readonly ITimer _answersDue;
     private ImmutableArray<SyphonServerDescription> _servers = [];
-    private HashSet<string>? _pings;
-    private bool _disposed;
-    private readonly TimeProvider _time;
 
-    /// <summary>Starts listening and asks every running server to announce itself.</summary>
-    /// <param name="loggerFactory">Where the directory logs servers coming and going.</param>
-    /// <param name="timeProvider">The clock announce timeouts run on; the system's when null.</param>
-    public SyphonServerDirectory(
-        ILoggerFactory? loggerFactory = null,
-        TimeProvider? timeProvider = null
-    )
+    // The servers that answered the current request; null while none is out.
+    private HashSet<string>? _answered;
+    private bool _disposed;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SyphonServerDirectory"/> class, which listens from now on and asks
+    /// every running server to announce itself.
+    /// </summary>
+    /// <param name="options">What the directory works with.</param>
+    public SyphonServerDirectory(SyphonServerDirectoryOptions? options = null)
     {
-        _time = timeProvider ?? TimeProvider.System;
-        _logger = (
-            loggerFactory ?? NullLoggerFactory.Instance
-        ).CreateLogger<SyphonServerDirectory>();
-        _subscription = NotificationHub.Subscribe(OnNotification);
+        options ??= new SyphonServerDirectoryOptions();
+        _logger = options.LoggerFactory.CreateLogger<SyphonServerDirectory>();
+        _answersDue = options.TimeProvider.CreateTimer(
+            _ => OnAnswersDue(),
+            state: null,
+            Timeout.InfiniteTimeSpan,
+            Timeout.InfiniteTimeSpan
+        );
+        _notifications = NotificationHub.Subscribe(OnNotification);
         Refresh();
     }
 
-    /// <summary>A server announced itself, on the main thread.</summary>
+    /// <summary>Raised when a server was found, on the main thread.</summary>
     public event EventHandler<SyphonServerDescription>? ServerAnnounced;
 
-    /// <summary>A server changed its description (its name), on the main thread.</summary>
+    /// <summary>Raised when a server changed its name, on the main thread.</summary>
     public event EventHandler<SyphonServerDescription>? ServerUpdated;
 
-    /// <summary>A server stopped, on the main thread.</summary>
+    /// <summary>Raised when a server stopped, on the main thread.</summary>
     public event EventHandler<SyphonServerDescription>? ServerRetired;
 
-    /// <summary>The servers known now.</summary>
+    /// <summary>Gets the servers known now.</summary>
     public ImmutableArray<SyphonServerDescription> Servers
     {
         get
@@ -65,37 +74,29 @@ public sealed partial class SyphonServerDirectory : IDisposable
         }
     }
 
-    /// <summary>Asks every running server to announce itself, which also checks the listed ones are alive.</summary>
+    /// <summary>Asks every running server to announce itself, which also finds out which listed ones are gone.</summary>
     public void Refresh()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        NotificationHub.Post(SyphonProtocol.AnnounceRequest, null, null);
+        NotificationHub.Post(SyphonProtocol.AnnounceRequest);
     }
 
-    /// <summary>The servers each time the set changes; the first result is the current set.</summary>
+    /// <summary>Follows the servers: the list as it is, then the new one each time it changes.</summary>
     /// <param name="cancellationToken">Ends the sequence.</param>
-    /// <returns>The servers, each time they change.</returns>
+    /// <returns>The lists. The sequence ends when the directory is disposed.</returns>
     public IAsyncEnumerable<ImmutableArray<SyphonServerDescription>> WatchAsync(
         CancellationToken cancellationToken = default
     )
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        Channel<ImmutableArray<SyphonServerDescription>> channel = Channel.CreateBounded<
-            ImmutableArray<SyphonServerDescription>
-        >(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest });
-        lock (_gate)
-        {
-            _watchers.Add(channel);
-            _ = channel.Writer.TryWrite(_servers);
-        }
-
-        return Watch(channel, cancellationToken);
+        return FollowAsync(cancellationToken);
     }
 
-    /// <summary>Waits for a server to be announced.</summary>
+    /// <summary>Waits for a server.</summary>
     /// <param name="match">Which server.</param>
     /// <param name="cancellationToken">Stops waiting.</param>
-    /// <returns>The first server that matches, already listed or announced later.</returns>
+    /// <returns>The first server that matches, listed already or announced later.</returns>
+    /// <exception cref="ObjectDisposedException">The directory was disposed before a server matched.</exception>
     public async Task<SyphonServerDescription> WaitForServerAsync(
         Func<SyphonServerDescription, bool> match,
         CancellationToken cancellationToken = default
@@ -107,16 +108,13 @@ public sealed partial class SyphonServerDirectory : IDisposable
                 .ConfigureAwait(false)
         )
         {
-            foreach (SyphonServerDescription server in servers)
+            if (servers.FirstOrDefault(match) is { } server)
             {
-                if (match(server))
-                {
-                    return server;
-                }
+                return server;
             }
         }
 
-        throw new OperationCanceledException(cancellationToken);
+        throw new ObjectDisposedException(nameof(SyphonServerDirectory));
     }
 
     /// <inheritdoc/>
@@ -138,18 +136,33 @@ public sealed partial class SyphonServerDirectory : IDisposable
             _watchers.Clear();
         }
 
-        _subscription.Dispose();
+        _notifications.Dispose();
+        _answersDue.Dispose();
     }
 
-    private async IAsyncEnumerable<ImmutableArray<SyphonServerDescription>> Watch(
-        Channel<ImmutableArray<SyphonServerDescription>> channel,
+    private async IAsyncEnumerable<ImmutableArray<SyphonServerDescription>> FollowAsync(
         [EnumeratorCancellation] CancellationToken cancellationToken
     )
     {
+        // Whoever reads slowly gets the latest list next.
+        var lists = Channel.CreateBounded<ImmutableArray<SyphonServerDescription>>(
+            new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest }
+        );
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                yield break;
+            }
+
+            _watchers.Add(lists);
+            _ = lists.Writer.TryWrite(_servers);
+        }
+
         try
         {
             await foreach (
-                ImmutableArray<SyphonServerDescription> servers in channel
+                ImmutableArray<SyphonServerDescription> servers in lists
                     .Reader.ReadAllAsync(cancellationToken)
                     .ConfigureAwait(false)
             )
@@ -161,226 +174,148 @@ public sealed partial class SyphonServerDirectory : IDisposable
         {
             lock (_gate)
             {
-                _ = _watchers.Remove(channel);
+                _ = _watchers.Remove(lists);
             }
         }
     }
 
-    private void OnNotification(string name, NSDictionary? userInfo)
+    private void OnNotification(string name, NSDictionary? description)
     {
-        try
+        if (string.Equals(name, SyphonProtocol.AnnounceRequest, StringComparison.Ordinal))
         {
-            Handle(name, userInfo);
+            OnAnnounceRequested();
         }
-        catch (Exception error)
+        else if (
+            description is null
+            || !ServerDescriptionDictionary.TryRead(
+                description,
+                out SyphonServerDescription? server
+            )
+        )
         {
-            // Not rethrown: the notification arrives on the main run loop, which must keep serving
-            // every other server and directory. The failure is an application's event handler or a
-            // malformed announcement from another process.
-            LogNotificationFailed(error, name);
+            LogMalformed(name);
+        }
+        else
+        {
+            switch (name)
+            {
+                case SyphonProtocol.Announce:
+                    OnAnnounced(server);
+                    break;
+                case SyphonProtocol.Update:
+                    OnUpdated(server);
+                    break;
+                default:
+                    OnRetired(server.Id);
+                    break;
+            }
         }
     }
 
-    private void Handle(string name, NSDictionary? userInfo)
-    {
-        if (name == SyphonProtocol.AnnounceRequest)
-        {
-            StartPing();
-            return;
-        }
-
-        if (userInfo is null)
-        {
-            LogMalformed(name);
-            return;
-        }
-
-        SyphonServerDescription server = new(userInfo);
-        if (server.Uuid.Length == 0)
-        {
-            LogMalformed(name);
-            return;
-        }
-
-        switch (name)
-        {
-            case SyphonProtocol.Announce:
-                bool added;
-                lock (_gate)
-                {
-                    _ = _pings?.Add(server.Uuid);
-                    added = !_servers.Contains(server);
-                    if (added)
-                    {
-                        Changed(_servers.Add(server));
-                    }
-                }
-
-                if (added)
-                {
-                    LogAnnounced(server.Name, server.AppName, server.Uuid);
-                    ServerAnnounced?.Invoke(this, server);
-                }
-
-                break;
-            case SyphonProtocol.Update:
-                bool updated;
-                lock (_gate)
-                {
-                    int index = _servers.IndexOf(server);
-                    updated = index >= 0;
-                    if (updated)
-                    {
-                        Changed(_servers.SetItem(index, server));
-                    }
-                }
-
-                if (updated)
-                {
-                    LogUpdated(server.Name, server.Uuid);
-                    ServerUpdated?.Invoke(this, server);
-                }
-
-                break;
-            case SyphonProtocol.Retire:
-                Retire([server]);
-                break;
-            default:
-                break;
-        }
-    }
-
-    // Any application's announce request is a liveness check: servers answer with an announce, and
-    // those that have not answered by the timeout are gone (SyphonServerDirectory handleAnnounceRequest).
-    private void StartPing()
+    private void OnAnnounced(SyphonServerDescription server)
     {
         lock (_gate)
         {
-            if (_pings is not null || _disposed)
+            _ = _answered?.Add(server.Id);
+            if (_disposed || IndexOf(server.Id) >= 0)
             {
                 return;
             }
 
-            _pings = [with(StringComparer.Ordinal)];
+            SetServers(_servers.Add(server));
         }
 
-        _ = Task.Delay(SyphonProtocol.AnnounceTimeout, _time)
-            .ContinueWith(
-                _ =>
-                {
-                    SyphonServerDescription[] silent;
-                    lock (_gate)
-                    {
-                        HashSet<string> answered = _pings!;
-                        _pings = null;
-                        silent = [.. _servers.Where(s => !answered.Contains(s.Uuid))];
-                    }
-
-                    if (silent.Length == 0)
-                    {
-                        return;
-                    }
-
-                    foreach (SyphonServerDescription server in silent)
-                    {
-                        LogSilent(server.Name, server.Uuid);
-                    }
-
-                    // On the main thread, where the directory's other events are raised.
-                    DispatchQueue.MainQueue.DispatchAsync(() => OnMain(() => Retire(silent)));
-                },
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default
-            );
+        LogAnnounced(server.Name, server.ApplicationName, server.Id);
+        Raise(ServerAnnounced, server);
     }
 
-    private void Retire(IReadOnlyCollection<SyphonServerDescription> servers)
+    private void OnUpdated(SyphonServerDescription server)
     {
-        List<SyphonServerDescription> removed = [];
         lock (_gate)
         {
-            ImmutableArray<SyphonServerDescription> remaining = _servers;
-            foreach (SyphonServerDescription server in servers)
+            int index = IndexOf(server.Id);
+            if (_disposed || index < 0)
             {
-                int index = remaining.IndexOf(server);
-                if (index >= 0)
-                {
-                    removed.Add(remaining[index]);
-                    remaining = remaining.RemoveAt(index);
-                }
+                return;
             }
 
-            if (removed.Count > 0)
-            {
-                Changed(remaining);
-            }
+            SetServers(_servers.SetItem(index, server));
         }
 
-        foreach (SyphonServerDescription server in removed)
-        {
-            LogRetired(server.Name, server.Uuid);
-            ServerRetired?.Invoke(this, server);
-        }
+        LogUpdated(server.Name, server.Id);
+        Raise(ServerUpdated, server);
     }
 
-    private void OnMain(Action action)
+    private void OnRetired(string id)
     {
-        try
+        SyphonServerDescription server;
+        lock (_gate)
         {
-            action();
+            int index = IndexOf(id);
+            if (_disposed || index < 0)
+            {
+                return;
+            }
+
+            server = _servers[index];
+            SetServers(_servers.RemoveAt(index));
         }
-        catch (Exception error)
+
+        LogRetired(server.Name, server.Id);
+        Raise(ServerRetired, server);
+    }
+
+    private void OnAnnounceRequested()
+    {
+        lock (_gate)
         {
-            // Not rethrown, for the reason OnNotification gives.
-            LogNotificationFailed(error, SyphonProtocol.Retire);
+            if (_answered is null && !_disposed)
+            {
+                _answered = [with(StringComparer.Ordinal)];
+                _ = _answersDue.Change(SyphonProtocol.AnnounceTimeout, Timeout.InfiniteTimeSpan);
+            }
         }
     }
 
-    [LoggerMessage(
-        EventId = 90,
-        Level = LogLevel.Debug,
-        Message = "Syphon server \"{Name}\" of {AppName} announced ({Uuid})"
-    )]
-    private partial void LogAnnounced(string name, string appName, string uuid);
+    private void OnAnswersDue()
+    {
+        SyphonServerDescription[] silent;
+        lock (_gate)
+        {
+            if (_answered is not { } answered)
+            {
+                return;
+            }
 
-    [LoggerMessage(
-        EventId = 91,
-        Level = LogLevel.Debug,
-        Message = "Syphon server {Uuid} is now \"{Name}\""
-    )]
-    private partial void LogUpdated(string name, string uuid);
+            _answered = null;
+            silent = [.. _servers.Where(server => !answered.Contains(server.Id))];
+        }
 
-    [LoggerMessage(
-        EventId = 92,
-        Level = LogLevel.Debug,
-        Message = "Syphon server \"{Name}\" retired ({Uuid})"
-    )]
-    private partial void LogRetired(string name, string uuid);
+        foreach (SyphonServerDescription server in silent)
+        {
+            LogSilent(server.Name, server.Id);
 
-    [LoggerMessage(
-        EventId = 93,
-        Level = LogLevel.Information,
-        Message = "Syphon server \"{Name}\" did not answer an announce request and is dropped ({Uuid})"
-    )]
-    private partial void LogSilent(string name, string uuid);
-
-    [LoggerMessage(
-        EventId = 94,
-        Level = LogLevel.Warning,
-        Message = "Ignored a Syphon {Notification} notification without a server description"
-    )]
-    private partial void LogMalformed(string notification);
-
-    [LoggerMessage(
-        EventId = 95,
-        Level = LogLevel.Error,
-        Message = "Handling a Syphon {Notification} notification failed"
-    )]
-    private partial void LogNotificationFailed(Exception error, string notification);
+            // On the main thread, like every other change.
+            DispatchQueue.MainQueue.DispatchAsync(() => OnRetired(server.Id));
+        }
+    }
 
     // Called holding the lock.
-    private void Changed(ImmutableArray<SyphonServerDescription> servers)
+    private int IndexOf(string id)
+    {
+        for (int i = 0; i < _servers.Length; i++)
+        {
+            if (string.Equals(_servers[i].Id, id, StringComparison.Ordinal))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    // Called holding the lock.
+    private void SetServers(ImmutableArray<SyphonServerDescription> servers)
     {
         _servers = servers;
         foreach (Channel<ImmutableArray<SyphonServerDescription>> watcher in _watchers)
@@ -388,4 +323,54 @@ public sealed partial class SyphonServerDirectory : IDisposable
             _ = watcher.Writer.TryWrite(servers);
         }
     }
+
+    [SuppressMessage(
+        "Design",
+        "CA1031:Do not catch general exception types",
+        Justification = "An exception that leaves a native callback ends the process, so what the application's handler raised is logged instead."
+    )]
+    private void Raise(
+        EventHandler<SyphonServerDescription>? handlers,
+        SyphonServerDescription server
+    )
+    {
+        try
+        {
+            handlers?.Invoke(this, server);
+        }
+        catch (Exception error)
+        {
+            LogHandlerFailed(error, server.Name);
+        }
+    }
+
+    [LoggerMessage(
+        90,
+        LogLevel.Debug,
+        "Syphon server \"{Name}\" of {Application} announced ({Id})"
+    )]
+    private partial void LogAnnounced(string name, string application, string id);
+
+    [LoggerMessage(91, LogLevel.Debug, "Syphon server {Id} is now \"{Name}\"")]
+    private partial void LogUpdated(string name, string id);
+
+    [LoggerMessage(92, LogLevel.Debug, "Syphon server \"{Name}\" retired ({Id})")]
+    private partial void LogRetired(string name, string id);
+
+    [LoggerMessage(
+        93,
+        LogLevel.Information,
+        "Syphon server \"{Name}\" did not answer an announce request and is dropped ({Id})"
+    )]
+    private partial void LogSilent(string name, string id);
+
+    [LoggerMessage(
+        94,
+        LogLevel.Warning,
+        "Ignored a Syphon {Notification} notification without a server description"
+    )]
+    private partial void LogMalformed(string notification);
+
+    [LoggerMessage(95, LogLevel.Error, "A handler for a change of Syphon server \"{Name}\" failed")]
+    private partial void LogHandlerFailed(Exception error, string name);
 }

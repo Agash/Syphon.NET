@@ -18,24 +18,17 @@ knows, build with `-p:ValidateXcodeVersion=false`.
 ## How it is built
 
 The library implements the Syphon protocol in C# on Microsoft's macOS bindings: `Protocol/` holds the
-wire format (message types, keys, archived payloads), the message ports, the notification thread and
-each side's connection; the public types sit on top. `external/Syphon-Framework` is the upstream
+wire format (message types, keys, archived payloads), the message ports, the notifications and each
+side's connection; `Graphics/` holds the shared surfaces and the GPU copies; the public types sit on top. `external/Syphon-Framework` is the upstream
 framework, kept as the protocol reference. When a behaviour is in question, the framework's source is
 the answer.
 
 ## Tests
 
-The tests run in an AppKit host (`tests/Syphon.NET.Tests/Main.cs`) and need a Metal GPU. The interop
-tests exchange frames with the Syphon framework in a separate process through
-[syphon-python](https://github.com/cansik/syphon-python) and `tests/interop/syphon_peer.py`. They find
-Python in `SYPHON_PYTHON`, else `~/syphon-venv/bin/python`, and fail when it is missing:
-
-```sh
-python3.12 -m venv ~/syphon-venv
-~/syphon-venv/bin/pip install syphon-python numpy pyobjc-framework-Cocoa
-```
-
-syphon-python ships wheels for CPython 3.8 to 3.12.
+The tests run in an AppKit host (`tests/Syphon.NET.Tests/Program.cs`) and need a Metal GPU. The build
+compiles the protocol part of the Syphon framework from the submodule with `clang`, and the interop tests
+start the test program a second time to run it: `Framework/FrameworkPeer.cs` is the framework's server or
+client in a process of its own, driven without Syphon.NET.
 
 ## Native AOT
 
@@ -77,7 +70,7 @@ By contributing you agree that your contributions are licensed under the MIT Lic
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
 
 ```
-fix(webhooks): reject a signature computed over the decoded body
+fix(client): keep the frame while the server resizes
 ```
 
 Keep the subject under 50 characters and in the imperative mood. Add a body only when the reason for

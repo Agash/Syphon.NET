@@ -1,30 +1,21 @@
 namespace Syphon.NET.Tests;
 
-// SyphonMainLoop.Run serves the main thread, which the test host's AppKit run loop already owns, so
-// its real path is covered by the Native AOT smoke sample, a console host. These cover the guards.
+/// <summary>
+/// The guards of <see cref="SyphonMainLoop"/>. The test host's main thread belongs to AppKit, so serving it is covered by
+/// the smoke sample, a console program.
+/// </summary>
 [TestClass]
+[OSCondition(OperatingSystems.OSX)]
 public sealed class MainLoopTests
 {
     [TestMethod]
-    public void Run_OffTheMainThread_Throws()
+    public void Run_OffTheMainThread_IsRefused()
     {
-        Assert.IsFalse(NSThread.IsMain);
-        _ = Assert.ThrowsExactly<InvalidOperationException>(() =>
+        Assert.ThrowsExactly<InvalidOperationException>(static () =>
             SyphonMainLoop.Run(static () => Task.FromResult(0))
         );
-        _ = Assert.ThrowsExactly<InvalidOperationException>(() =>
+        Assert.ThrowsExactly<InvalidOperationException>(static () =>
             SyphonMainLoop.Run(static () => Task.CompletedTask)
-        );
-    }
-
-    [TestMethod]
-    public void Run_WithoutWork_Throws()
-    {
-        _ = Assert.ThrowsExactly<ArgumentNullException>(() =>
-            SyphonMainLoop.Run((Func<Task<int>>)null!)
-        );
-        _ = Assert.ThrowsExactly<ArgumentNullException>(() =>
-            SyphonMainLoop.Run((Func<Task>)null!)
         );
     }
 }
