@@ -85,6 +85,13 @@ finally
 }
 
 XElement total = XDocument.Load(args[1]).Root!;
+if (!total.Descendants("package").Any())
+{
+    // The coverage tool measures nothing on GitHub's Mac runners. The tests decide over the job.
+    Console.WriteLine("::warning::The coverage reports are empty.");
+    return 0;
+}
+
 string[] summary =
 [
     "### Coverage",
