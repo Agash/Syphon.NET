@@ -67,7 +67,7 @@ jobs:
 
       - name: Summarize coverage
         if: always()
-        run: dotnet run eng/MergeCoverage.cs -- tests coverage.cobertura.xml "$GITHUB_STEP_SUMMARY"
+        run: dotnet run eng/MergeCoverage.cs -- TestResults coverage.cobertura.xml "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coverage report
         if: always()

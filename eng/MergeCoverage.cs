@@ -5,6 +5,7 @@
 //
 // The summary is Markdown, added to the end of its file, or written to the console without one.
 
+#:property TargetFramework=net11.0
 #:property PublishAot=false
 #:property GenerateDocumentationFile=false
 
@@ -50,6 +51,12 @@ try
         string normalized = Path.Combine(work, $"{reports.Count}.cobertura.xml");
         document.Save(normalized);
         reports.Add(normalized);
+    }
+
+    if (reports.Count == 0)
+    {
+        Console.Error.WriteLine($"There are no reports in {args[0]}.");
+        return 1;
     }
 
     using Process merge = Process.Start(
